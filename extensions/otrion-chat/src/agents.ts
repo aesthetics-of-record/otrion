@@ -513,7 +513,18 @@ export class AgentStore {
 
 	async install(id: AgentId, progress?: (percent: number) => void) {
 		if (await this.isInstalled(id)) { return; }
-		await this.installRelease(id, bundledVersion(id), false, progress);
+		const bundled = bundledVersion(id);
+		// Start from the publisher's current release. The bundled one is the fallback when it cannot be found or verified.
+		const latest = await this.availableUpdate(id, bundled).catch(() => undefined);
+		if (latest && !installIssue(id)) {
+			try {
+				await this.installRelease(id, latest, true, progress);
+				return;
+			} catch {
+				// Fall back to the bundled release below.
+			}
+		}
+		await this.installRelease(id, bundled, false, progress);
 	}
 
 	async update(id: AgentId, target: string, progress?: (percent: number) => void) {
