@@ -272,7 +272,7 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		const store = new AgentStore(managed, { get: async key => {
 			assert.match(key, /^agent-auth\.remote\.ssh-remote\+test\./);
 			return credentials.get(key);
-		} });
+		} }, async () => { throw new Error('Offline.'); });
 		assert.equal(isAgent('toString'), false);
 		assert.equal(isAgent('gemini'), false);
 		assert.equal(allowed('grok'), false);
