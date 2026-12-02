@@ -105,6 +105,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	let options: SessionOption[] = [];
 	let cost: { amount: number; currency: string } | undefined;
 	let configuring = false;
+	/** Option changes and reconnects run one at a time, in the order they were requested. */
+	let configuration = Promise.resolve();
+	let pendingConfigurations = 0;
+	/** The newest webview option request that has been applied or rejected. */
+	let optionRequest = 0;
 	let commands: { name: string; description?: string }[] = [];
 	const preferenceKey = 'sessionOptions.v1.' + selected;
 	function saveSessionOptions() {
@@ -121,7 +126,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function metadata() {
-		return { options, commands, configuring, recordedModel: record.recordedModel, connected: !!client && !client.closed,
+		return { options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
 			workspace: record.cwd ? basename(record.cwd) : vscode.workspace.workspaceFolders?.[0]?.name, cwd: sessionDirectory() };
 	}
 
@@ -131,29 +136,46 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function publishMetadata() {
-		void emit({ type: 'metadata', ...metadata() });
+		void emit({ type: 'metadata', tabId: record.id, ...metadata() });
 	}
 
+	// The webview receives the transcript once, then only the rows that changed.
+	// Each update names the version it builds on, so a webview that missed one asks for a full copy.
 	const dirtyRows = new Set<number>();
 	let flushTimer: NodeJS.Timeout | undefined;
-	function clearUpdates() {
+	let sentRows: ChatMessage[] = [];
+	let transcriptVersion = 0;
+	let sendFullTranscript = true;
+	function transcriptUpdate() {
 		clearTimeout(flushTimer);
 		flushTimer = undefined;
+		const base = transcriptVersion;
+		const full = sendFullTranscript;
+		const rows: { index: number; message: ChatMessage }[] = [];
+		if (!full) {
+			for (let index = 0; index < messages.length; index++) {
+				if (sentRows[index] !== messages[index] || dirtyRows.has(index)) { rows.push({ index, message: messages[index] }); }
+			}
+		}
 		dirtyRows.clear();
+		if (!full && !rows.length && sentRows.length === messages.length) { return undefined; }
+		sendFullTranscript = false;
+		sentRows = messages.slice();
+		transcriptVersion++;
+		return full ? { full, version: transcriptVersion, messages } : { full, base, version: transcriptVersion, length: messages.length, rows };
 	}
 	function publishRow(index: number) {
 		dirtyRows.add(index);
 		flushTimer ??= setTimeout(() => {
-			const rows = [...dirtyRows].map(index => ({ index, message: messages[index] }));
-			clearUpdates();
-			emit({ type: 'transcript', tabId: record.id, rows, status, activity: turn?.activity });
+			const transcript = transcriptUpdate();
+			if (transcript) { emit({ type: 'transcript', tabId: record.id, transcript, status, activity: turn?.activity }); }
 		}, 40);
 	}
 
 	function snapshot() {
-		clearUpdates();
+		const transcript = transcriptUpdate();
 		changed();
-		void emit({ type: 'state', tabId: record.id, messages, queue: queue.map(({ id, label }) => ({ id, label })),
+		void emit({ type: 'state', tabId: record.id, transcript, rowCount: messages.length, queue: queue.map(({ id, label }) => ({ id, label })),
 			deliveryError: queue.some(item => item.uncertain) ? 'Delivery was not confirmed. Check the conversation before sending again.' : undefined,
 			canSteer: !!(turn?.prompting && !turn.cancelled && client?.supportsSteering && !steering), steering: !!steering,
 			status, connectionIssue, location: agentLocation(), busy: !!turn, activity: turn?.activity, selected, agentName: agents[selected].name,
@@ -266,12 +288,34 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		}
 	}
 
-	async function configure(change?: { id: string; value: unknown }) {
-		if (turn || configuring || !allowed(selected) || !vscode.workspace.isTrusted) { snapshot(); return; }
+	function configure(change?: { id: string; value: unknown; request?: number }) {
+		if (turn || !allowed(selected) || !vscode.workspace.isTrusted) {
+			acknowledge(change);
+			snapshot();
+			return Promise.resolve();
+		}
+		pendingConfigurations++;
 		configuring = true;
+		const run = configuration.then(() => applyConfiguration(change)).finally(() => {
+			acknowledge(change);
+			if (--pendingConfigurations === 0) { configuring = false; }
+			snapshot();
+		});
+		configuration = run.catch(() => undefined);
+		return run;
+	}
+
+	function acknowledge(change?: { request?: number }) {
+		if (Number.isSafeInteger(change?.request)) { optionRequest = Math.max(optionRequest, change!.request!); }
+	}
+
+	async function applyConfiguration(change?: { id: string; value: unknown }) {
+		if (turn || disposed || !allowed(selected) || !vscode.workspace.isTrusted) { return; }
 		connectionIssue = undefined;
-		status = client ? '' : record.remoteId ? 'Loading conversation…' : 'Loading session options…';
-		snapshot();
+		if (!client || client.closed) {
+			status = record.remoteId ? 'Loading conversation…' : 'Loading session options…';
+			snapshot();
+		}
 		try {
 			const session = await connect(selected);
 			status = '';
@@ -289,9 +333,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			status = error.message;
 			connectionIssue = (error instanceof AgentSetupError || error instanceof AuthenticationRequired) ? 'setup' : !client || client.closed ? 'connection' : undefined;
 			if (client?.closed) { disconnect(); }
-		} finally {
-			configuring = false;
-			snapshot();
 		}
 	}
 
@@ -385,7 +426,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	async function send(input: unknown, queuedId?: string) {
-		if (disposed || !allowed(selected) || !vscode.workspace.isTrusted || configuring || !Array.isArray(input)) {
+		// Messages sent while an option change is applied use the new option.
+		while (configuring && !disposed) { await configuration; }
+		if (disposed || !allowed(selected) || !vscode.workspace.isTrusted || !Array.isArray(input)) {
 			snapshot();
 			return;
 		}
@@ -447,9 +490,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		} finally {
 			clearTimeout(active.timer);
 			if (active.cancelled || !client || client.closed) {
-				for (const row of messages.slice(active.start)) {
+				for (let index = active.start; index < messages.length; index++) {
+					const row = messages[index];
 					if (row.kind === 'tool' && (row.status === 'pending' || row.status === 'in_progress')) {
 						row.status = active.cancelled ? 'cancelled' : 'ended';
+						dirtyRows.add(index);
 					}
 				}
 			}
@@ -562,11 +607,18 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function suspend() {
-		clearUpdates();
+		clearTimeout(flushTimer);
+		flushTimer = undefined;
 		if (turn) { turn.cancelled = true; clearTimeout(turn.timer); }
 		disconnect();
 	}
+	function resync() {
+		sendFullTranscript = true;
+		snapshot();
+	}
 	function select() {
+		// The webview may be showing another session.
+		sendFullTranscript = true;
 		if (!client || client.closed || authRevision !== connectedRevision) { void configure(); }
 		else { snapshot(); }
 	}
@@ -575,5 +627,5 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
-		get sessionCost() { return cost; }, retrySetup, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
+		get sessionCost() { return cost; }, retrySetup, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

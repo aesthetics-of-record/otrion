@@ -41,6 +41,35 @@ test('Replayed user messages keep mentioned files as parts', () => {
 	}]);
 });
 
+test('Session transcripts are saved per session and read back before writes finish', async () => {
+	const { TranscriptStore } = require(path.join(extension, 'out', 'transcriptStore.js'));
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-transcripts-test-'));
+	try {
+		const store = new TranscriptStore(directory, 60_000);
+		const first = [{ role: 'You', text: 'First' }];
+		store.update('a', first);
+		store.update('b', [{ role: 'You', text: 'Second' }]);
+		first.push({ role: 'Agent', text: 'Reply' });
+		const written = store.flush();
+		const whileWriting = await store.read('a');
+		await written;
+		store.update('b', []);
+		store.update('c', [{ role: 'You', text: 'Third' }]);
+		const scheduled = await store.read('c');
+		await store.flush();
+		const reopened = new TranscriptStore(directory);
+		assert.deepEqual({
+			whileWriting, scheduled,
+			files: (await fs.readdir(directory)).sort(),
+			reopened: await Promise.all(['a', 'b', 'c', 'missing'].map(id => reopened.read(id))),
+		}, {
+			whileWriting: first, scheduled: [{ role: 'You', text: 'Third' }],
+			files: ['a.json', 'c.json'],
+			reopened: [first, [], [{ role: 'You', text: 'Third' }], []],
+		});
+	} finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
 test('Antigravity checks the native download and isolates Gemini key settings', async () => {
 	const { configureAntigravityKeyProfile, installAntigravity } = require(path.join(extension, 'out', 'antigravity.js'));
 	const home = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-agy-test-'));
@@ -429,6 +458,8 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				assert.equal(record.queue[0].label, 'keep');
 				await session.sendQueued(record.queue[0].id);
 				assert.equal(record.messages.at(-1).text, 'keep');
+				// After the first full copy, the webview only receives changed rows.
+				assert.deepEqual({ rows: replayTranscript(states), diffs: states.some(state => state.transcript?.full === false) }, { rows: record.messages, diffs: true });
 			} finally {
 				session.dispose();
 			}
@@ -453,6 +484,10 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				assert.equal(states.at(-1).options.find(o => o.kind === 'model').current, 'sol');
 				await reopened.configure({ id: 'model', value: 'astra' });
 				assert.equal(states.at(-1).options.find(o => o.kind === 'model').current, 'astra');
+				// Quick successive choices apply in order instead of dropping the later one.
+				await Promise.all([reopened.configure({ id: 'model', value: 'sol', request: 1 }), reopened.configure({ id: 'model', value: 'astra', request: 2 })]);
+				assert.deepEqual({ model: states.at(-1).options.find(o => o.kind === 'model').current, request: states.at(-1).optionRequest, configuring: states.at(-1).configuring },
+					{ model: 'astra', request: 2, configuring: false });
 			} finally {
 				reopened.dispose();
 			}
@@ -497,6 +532,24 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
 	}
 });
+
+/** Rebuilds the transcript a webview shows from the session updates it received. */
+function replayTranscript(messages) {
+	let rows = [];
+	let version;
+	for (const { transcript } of messages) {
+		if (!transcript) { continue; }
+		if (transcript.full) {
+			rows = [...transcript.messages];
+		} else {
+			assert.equal(transcript.base, version);
+			rows.length = transcript.length;
+			for (const { index, message } of transcript.rows) { rows[index] = message; }
+		}
+		version = transcript.version;
+	}
+	return rows;
+}
 
 // Use the real packaged npm against a loopback registry. Each fixture's install script
 // spawns "node" by name, just like dependencies that need the host runtime during setup.

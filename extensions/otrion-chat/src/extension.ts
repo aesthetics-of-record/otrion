@@ -9,8 +9,31 @@ import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
 import { chatHtml } from './chatHtml';
 import { createSession, type SessionRecord } from './chatSession';
+import type { ChatMessage } from './transcript';
+import { TranscriptStore } from './transcriptStore';
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
+
+/** A session as kept in workspace state. Its transcript lives in the transcript store. */
+interface StoredRecord extends Omit<SessionRecord, 'messages'> {
+	/** Always empty. Older versions stored the whole transcript here. */
+	messages?: ChatMessage[];
+	/** The number of transcript rows in the transcript store. */
+	rows?: number;
+	/** The first line of the first prompt, so unloaded sessions keep their titles. */
+	preview?: string;
+}
+
+let flushTranscripts: (() => Promise<unknown>) | undefined;
+
+/** Waits for scheduled transcript writes before the extension host stops. */
+export function deactivate() {
+	return flushTranscripts?.();
+}
+
+function firstPrompt(messages: readonly ChatMessage[]) {
+	return messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || undefined;
+}
 
 export function activate(context: vscode.ExtensionContext) {
 	const media = vscode.Uri.joinPath(context.extensionUri, 'media');
@@ -24,8 +47,28 @@ export function activate(context: vscode.ExtensionContext) {
 	let enabledAgents = new Set(agentIds.filter(allowed));
 	context.subscriptions.push(history, recent, sidebar);
 	const key = 'chatSessions.v1';
-	const saved = context.workspaceState.get<{ records: SessionRecord[]; tabs: string[]; active: string }>(key);
-	const records = new Map((saved?.records ?? []).map(record => [record.id, record]));
+	const saved = context.workspaceState.get<{ records: StoredRecord[]; tabs: string[]; active: string }>(key);
+	const savedTabs = saved?.tabs ?? [];
+	const transcripts = new TranscriptStore(vscode.Uri.joinPath(context.storageUri ?? context.globalStorageUri, 'transcripts').fsPath);
+	context.subscriptions.push(transcripts);
+	flushTranscripts = () => transcripts.flush();
+	// Transcripts load when their session opens. Closed sessions only keep what history and titles need.
+	const unloaded = new Map<string, { rows: number; preview?: string }>();
+	const records = new Map<string, SessionRecord>();
+	let legacy = false;
+	for (const { messages, rows, preview, ...record } of saved?.records ?? []) {
+		if (messages?.length) {
+			transcripts.update(record.id, messages);
+			legacy = true;
+		}
+		const count = messages?.length || rows;
+		if (count) { unloaded.set(record.id, { rows: count, preview: preview ?? firstPrompt(messages ?? []) }); }
+		records.set(record.id, { ...record, messages: [] });
+	}
+	// Older versions kept every transcript in workspace state. Keep that copy until each transcript has its own file.
+	let migration: Promise<void> | undefined = legacy ? transcripts.flush().then(written => {
+		if (written) { migration = undefined; save(); }
+	}) : undefined;
 	const tabs = new Map<string, ReturnType<typeof createSession>>();
 	const editors = new Map<string, vscode.WebviewPanel>();
 	const drafts = new Map<string, unknown[]>();
@@ -121,7 +164,36 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 
 	function title(record: SessionRecord) {
-		return record.title || record.messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || agents[record.agent].name + ' Session';
+		return record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
+	}
+	function hasTranscript(record: SessionRecord) {
+		return record.messages.length > 0 || unloaded.has(record.id);
+	}
+	const loading = new Map<string, Promise<void>>();
+	/** Reads the transcript of a closed session. Sessions must be loaded before they mount. */
+	function load(record: SessionRecord) {
+		if (!unloaded.has(record.id)) { return Promise.resolve(); }
+		let promise = loading.get(record.id);
+		if (!promise) {
+			promise = transcripts.read(record.id).then(messages => {
+				loading.delete(record.id);
+				if (unloaded.delete(record.id)) { record.messages = messages; }
+			});
+			loading.set(record.id, promise);
+		}
+		return promise;
+	}
+	function unload(record: SessionRecord) {
+		transcripts.update(record.id, record.messages);
+		if (record.messages.length) {
+			unloaded.set(record.id, { rows: record.messages.length, preview: firstPrompt(record.messages) });
+			record.messages = [];
+		}
+	}
+	function stored(record: SessionRecord): StoredRecord {
+		const { messages, ...rest } = record;
+		const transcript = unloaded.get(record.id);
+		return { ...rest, messages: [], rows: messages.length || transcript?.rows, preview: firstPrompt(messages) ?? transcript?.preview };
 	}
 	function historyItems(source: SessionHistory) {
 		const known = new Map([...records.values()].filter(record => record.remoteId).map(record => [record.agent + '/' + record.remoteId, record]));
@@ -131,7 +203,7 @@ export function activate(context: vscode.ExtensionContext) {
 		}));
 		if (vscode.workspace.isTrusted) {
 			for (const record of records.values()) {
-				if (!enabledAgents.has(record.agent) || (!tabs.has(record.id) && !record.messages.length)
+				if (!enabledAgents.has(record.agent) || (!tabs.has(record.id) && !hasTranscript(record))
 					|| (record.remoteId && source.entries.has(record.agent + '/' + record.remoteId))) { continue; }
 				items.push({ id: record.id, label: title(record), agent: record.agent, detail: agents[record.agent].name,
 					cwd: record.cwd ?? '', updatedAt: record.updatedAt, active: record.id === active });
@@ -143,7 +215,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	function save() {
 		publishSidebar?.();
-		void context.workspaceState.update(key, { records: [...records.values()], tabs: sideIds(), active });
+		if (!migration) { void context.workspaceState.update(key, { records: [...records.values()].map(stored), tabs: sideIds(), active }); }
 		for (const [id, panel] of editors) {
 			const name = title(records.get(id)!);
 			if (panel.title !== name) { panel.title = name; }
@@ -165,14 +237,24 @@ export function activate(context: vscode.ExtensionContext) {
 			const panel = editors.get(record.id);
 			if (panel) { void panel.webview.postMessage(message); }
 			else if (active === record.id || message.type === 'restoreDraft') { void view?.webview.postMessage(message); }
-		}, save);
+		}, () => {
+			transcripts.update(record.id, record.messages);
+			save();
+		});
 		tabs.set(record.id, controller);
 	}
+	let opening = 0;
 	function open(id: string) {
 		const record = records.get(id);
 		if (!record || !isAgent(record.agent)) { return; }
 		const panel = editors.get(id);
 		if (panel) { panel.reveal(); return; }
+		const request = ++opening;
+		if (unloaded.has(id)) {
+			// Skip the session if another one opens while its transcript loads.
+			void load(record).then(() => { if (request === opening) { open(id); } });
+			return;
+		}
 		if (!tabs.has(id)) { mount(record); }
 		if (record.remoteId && !record.updatedAt) {
 			const key = record.agent + '/' + record.remoteId;
@@ -207,7 +289,14 @@ export function activate(context: vscode.ExtensionContext) {
 		tabs.delete(id);
 		refreshUsage();
 		drafts.delete(id);
-		if (!keepRecord && !records.get(id)?.messages.length) { records.delete(id); }
+		const record = records.get(id);
+		if (!record) { return; }
+		if (!keepRecord && !record.messages.length) {
+			records.delete(id);
+			transcripts.update(id, []);
+		} else {
+			unload(record);
+		}
 	}
 	function showRemaining() {
 		const next = sideIds().at(-1);
@@ -242,15 +331,21 @@ export function activate(context: vscode.ExtensionContext) {
 				ready = true;
 				if (restoreDrafts) {
 					restoreDrafts = false;
-					for (const id of saved?.tabs ?? []) {
+					const restored = savedTabs.flatMap(id => {
 						const record = records.get(id);
-						if (record && isAgent(record.agent) && initial[id]?.length && !tabs.has(id)) {
-							drafts.set(id, initial[id]);
-							mount(record);
-						}
+						return record && isAgent(record.agent) && initial[id]?.length && !tabs.has(id) ? [record] : [];
+					});
+					for (const record of restored) { drafts.set(record.id, initial[record.id]); }
+					if (restored.length) {
+						void Promise.all(restored.map(load)).then(() => {
+							for (const record of restored) {
+								if (records.get(record.id) === record && !tabs.has(record.id) && !editors.has(record.id)) { mount(record); }
+							}
+							save();
+						});
 					}
 				}
-				if (tab) { tab.snapshot(); void presentMenu(); } else { void empty().then(presentMenu); }
+				if (tab) { tab.resync(); void presentMenu(); } else { void empty().then(presentMenu); }
 				return;
 			}
 			if (!editorId && message?.type === 'sessionsSidebarVisible') {
@@ -341,7 +436,8 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 					break;
 				case 'options': void tab.configure(); break;
-				case 'setOption': void tab.configure({ id: message.id, value: message.value }); break;
+				case 'setOption': void tab.configure({ id: message.id, value: message.value, request: message.request }); break;
+				case 'resync': tab.resync(); break;
 				case 'findContext':
 					if (typeof message.query === 'string') { void tab.findContext(message.query, message.request); }
 					break;
@@ -424,9 +520,16 @@ export function activate(context: vscode.ExtensionContext) {
 			if (uri.scheme !== 'otrion-session' || !isAgent(records.get(uri.path.slice(1))?.agent)) { throw new Error('Chat session unavailable in this workspace.'); }
 			return { uri, dispose() {} };
 		},
-		resolveCustomEditor(document, panel) {
+		async resolveCustomEditor(document, panel) {
 			const id = document.uri.path.slice(1);
 			const record = records.get(id)!;
+			if (unloaded.has(id)) {
+				let closed = false;
+				const closing = panel.onDidDispose(() => { closed = true; });
+				await load(record);
+				closing.dispose();
+				if (closed) { return; }
+			}
 			if (!tabs.has(id)) { mount(record); }
 			editors.set(id, panel);
 			const focus = panel.onDidChangeViewState(refreshUsage);
