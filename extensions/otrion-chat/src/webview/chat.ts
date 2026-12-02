@@ -33,6 +33,8 @@ interface SessionMetadata {
 	options: ChatOption[];
 	commands?: { name: string; description?: string }[];
 	configuring: boolean;
+	/** The newest option request the agent has applied or rejected. */
+	optionRequest?: number;
 	connected: boolean;
 	workspace?: string;
 	cwd?: string;
@@ -47,6 +49,29 @@ const modeButton = element<HTMLButtonElement>('mode');
 const choicePanel = element('choice-panel');
 let choiceTrigger: HTMLButtonElement | undefined;
 
+/** Option choices shown before the agent confirms them. */
+const pendingChoices = new Map<string, { value: string | boolean; request: number; tab: string }>();
+let lastOptionRequest = 0;
+function chooseOption(option: ChatOption, value: string | boolean) {
+	// Requests stay ordered when a session moves to another webview.
+	const request = lastOptionRequest = Math.max(Date.now(), lastOptionRequest + 1);
+	pendingChoices.set(option.id, { value, request, tab: tabId });
+	post({ type: 'setOption', id: option.id, value, request });
+	updateMetadata(metadata);
+	updateComposer();
+}
+function confirmChoices(data: { tabId?: string; optionRequest?: number }) {
+	for (const [id, choice] of pendingChoices) {
+		if (choice.tab !== tabId || (choice.tab === data.tabId && choice.request <= (data.optionRequest ?? 0))) { pendingChoices.delete(id); }
+	}
+}
+function shownOptions(options: ChatOption[]) {
+	return options.map(option => {
+		const choice = pendingChoices.get(option.id);
+		return choice && choice.tab === tabId ? { ...option, current: choice.value } : option;
+	});
+}
+
 function choiceButtons(option: ChatOption, trigger: HTMLElement) {
 	return option.choices.map(choice => {
 		const button = document.createElement('button');
@@ -55,8 +80,7 @@ function choiceButtons(option: ChatOption, trigger: HTMLElement) {
 		if (choice.description) { button.title = choice.description; }
 		button.setAttribute('aria-pressed', String(choice.value === option.current));
 		button.addEventListener('click', () => {
-			beginConfiguration();
-			post({ type: 'setOption', id: option.id, value: choice.value });
+			chooseOption(option, choice.value);
 			if (choicePanel.contains(button)) {
 				closeChoices();
 				element('model-panel').focus();
@@ -80,11 +104,13 @@ function updateMetadata(data: SessionMetadata) {
 	const commandsChanged = metadata.commands !== data.commands && JSON.stringify(metadata.commands) !== JSON.stringify(data.commands);
 	metadata = data;
 	if (commandsChanged && !suggestions.hidden && input.textContent.startsWith('/')) { suggest(); }
-	const { options, workspace, connected, configuring } = data;
+	const { workspace, connected, configuring } = data;
+	const options = shownOptions(data.options);
+	const changing = pendingChoices.size > 0;
 	const model = options.find(option => option.kind === 'model');
 	const modelLabel = model?.choices.find(choice => choice.value === model.current)?.name ?? (typeof model?.current === 'string' ? model.current : 'Model');
 	const warning = element<HTMLDetailsElement>('resume-warning');
-	const mismatch = data.recordedModel && model && model.current !== data.recordedModel && connected && !configuring;
+	const mismatch = data.recordedModel && model && model.current !== data.recordedModel && connected && !configuring && !changing;
 	warning.hidden = !mismatch;
 	if (!mismatch) { warning.open = false; }
 	element('resume-warning-detail').textContent = mismatch ? `This session used ${data.recordedModel}. Current model: ${modelLabel}.` : '';
@@ -146,26 +172,25 @@ function updateMetadata(data: SessionMetadata) {
 			control.setAttribute('aria-label', label.textContent);
 			control.addEventListener('change', () => {
 				const value = typeof option.current === 'boolean' ? control.checked : control.checked ? 'on' : 'off';
-				beginConfiguration();
-				renderedOptions = '';
-				post({ type: 'setOption', id: option.id, value });
+				chooseOption(option, value);
 			});
 			label.append(control);
 			optionRows.append(label);
 		}
 	}
 	for (const field of Array.from(document.querySelectorAll<HTMLInputElement | HTMLButtonElement>('#model-options :is(input, button), #mode-options button, #choice-panel button'))) {
-		field.disabled = busy || configuring;
+		// Changes made while another is applied are queued by the session.
+		field.disabled = busy || (configuring && !connected);
 	}
 	const note = element('option-note');
-	note.textContent = configuring ? 'Loading settings…' : !allowed || !trusted ? 'Enable the agent in a trusted workspace to see its options.'
+	note.textContent = configuring && !options.length ? 'Loading settings…' : !allowed || !trusted ? 'Enable the agent in a trusted workspace to see its options.'
 		: !connected ? 'Open model settings to connect to the agent.' : !options.length ? 'This session has no model options.' : '';
 	if (!configuring && document.activeElement === element('model-panel')) {
 		optionRows.querySelector<HTMLButtonElement>('.option-row')?.focus();
 	}
 	note.hidden = !note.textContent;
 	const modeNote = element('mode-note');
-	modeNote.textContent = configuring ? 'Loading modes…' : !allowed || !trusted ? 'Enable the agent in a trusted workspace.'
+	modeNote.textContent = configuring && !options.length ? 'Loading modes…' : !allowed || !trusted ? 'Enable the agent in a trusted workspace.'
 		: connected && !options.some(o => o.kind === 'mode') ? 'This agent exposes no session modes.' : '';
 	modeNote.hidden = !modeNote.textContent;
 	element('workspace').textContent = workspace || 'Empty workspace';
@@ -384,7 +409,8 @@ function updateComposer() {
 	input.setAttribute('aria-placeholder', busy ? 'Queue a follow-up…' : defaultPlaceholder);
 	composerPlaceholder.textContent = busy ? 'Queue a follow-up…' : defaultPlaceholder;
 	composerPlaceholder.hidden = readDraft(input).length > 0;
-	send.disabled = readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded || metadata.configuring;
+	// Messages sent during an option change wait for it in the session.
+	send.disabled = readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
 	element<HTMLButtonElement>('attach-image').disabled = readingImages || !allowed || !trusted || !loaded;
 	element<HTMLButtonElement>('attach').disabled = !allowed || !trusted || !loaded;
 	stopButton.hidden = !busy;
@@ -653,6 +679,39 @@ function renderQueue(items: { id: string; label: string }[], canSteer: boolean, 
 }
 
 const nearEnd = () => thread.scrollHeight - thread.clientHeight - thread.scrollTop < 48;
+
+type TranscriptUpdate = { full: true; version: number; messages: TranscriptRow[] }
+	| { full: false; base: number; version: number; length: number; rows: { index: number; message: TranscriptRow }[] };
+/** The transcript version shown in `messages`, or undefined while waiting for a full copy. */
+let transcriptVersion: number | undefined;
+let resyncing = false;
+function requestTranscript(tab: string) {
+	transcriptVersion = undefined;
+	if (!resyncing) {
+		resyncing = true;
+		api.postMessage({ type: 'resync', tabId: tab });
+	}
+}
+function applyTranscript(tab: string, update: TranscriptUpdate | undefined) {
+	if (!update) {
+		// A webview that has no copy of this transcript cannot use an unchanged one.
+		if (transcriptVersion === undefined) { requestTranscript(tab); }
+		return;
+	}
+	if (update.full) {
+		while (messages.childElementCount > update.messages.length) { messages.lastElementChild!.remove(); }
+		update.messages.forEach((message, index) => renderTranscriptRow(index, message));
+		resyncing = false;
+	} else if (update.base === transcriptVersion) {
+		while (messages.childElementCount > update.length) { messages.lastElementChild!.remove(); }
+		for (const { index, message } of update.rows) { renderTranscriptRow(index, message); }
+	} else {
+		// An update was missed. Ask once for a full copy and ignore updates until it arrives.
+		requestTranscript(tab);
+		return;
+	}
+	transcriptVersion = update.version;
+}
 window.addEventListener('message', ({ data }) => {
 	if (data.type === 'empty' || data.type === 'state') {
 		element('chat-loading').hidden = true;
@@ -764,6 +823,8 @@ window.addEventListener('message', ({ data }) => {
 		busy = false;
 		renderStatus('');
 		messages.replaceChildren();
+		transcriptVersion = undefined;
+		resyncing = false;
 		document.querySelector('footer')!.hidden = true;
 		welcome.hidden = false;
 		element('home').hidden = false;
@@ -781,11 +842,14 @@ window.addEventListener('message', ({ data }) => {
 		}
 	} else if (data.type === 'state') {
 		const follow = nearEnd() || !welcome.hidden;
-		if (tabId !== data.tabId) { messages.replaceChildren(); }
-		while (messages.childElementCount > data.messages.length) { messages.lastElementChild!.remove(); }
+		if (tabId !== data.tabId) {
+			messages.replaceChildren();
+			transcriptVersion = undefined;
+			resyncing = false;
+		}
 		setTranscriptRoot(data.cwd ?? '');
-		data.messages.forEach((message: TranscriptRow, index: number) => renderTranscriptRow(index, message));
-		welcome.hidden = data.messages.length > 0;
+		applyTranscript(data.tabId, data.transcript);
+		welcome.hidden = data.rowCount > 0;
 		busy = data.busy;
 		allowed = data.allowed;
 		trusted = data.trusted;
@@ -800,6 +864,7 @@ window.addEventListener('message', ({ data }) => {
 			lastCaret = undefined;
 			renderDraft(drafts[tabId] ?? '');
 		}
+		confirmChoices(data);
 		updateMetadata(data);
 		renderQueue(data.queue ?? [], data.canSteer, data.steering, data.deliveryError ?? '');
 		connectionIssue = data.connectionIssue;
@@ -807,12 +872,14 @@ window.addEventListener('message', ({ data }) => {
 		updateComposer();
 		if (follow) { thread.scrollTop = thread.scrollHeight; }
 	} else if (data.type === 'metadata') {
+		if (data.tabId !== tabId) { return; }
 		if (data.cwd) { setTranscriptRoot(data.cwd); }
+		confirmChoices(data);
 		updateMetadata(data);
 		updateComposer();
 	} else if (data.type === 'transcript' && tabId === data.tabId) {
 		const follow = nearEnd();
-		for (const { index, message } of data.rows) { renderTranscriptRow(index, message); }
+		applyTranscript(data.tabId, data.transcript);
 		if (element('setup').hidden) { renderStatus(data.status, data.activity); }
 		if (follow) { thread.scrollTop = thread.scrollHeight; }
 	}
