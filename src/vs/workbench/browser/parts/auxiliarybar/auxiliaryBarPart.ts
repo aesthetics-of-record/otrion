@@ -175,7 +175,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 				const item = $('.otrion-session-tab');
 				item.classList.toggle('selected', tab.active);
 				const button = document.createElement('button');
-				const label = $('span');
+				const label = $('span.otrion-session-title');
 				label.textContent = tab.title;
 				if (tab.busy) {
 					const spinner = renderIcon(ThemeIcon.modify(Codicon.loading, 'spin'));
