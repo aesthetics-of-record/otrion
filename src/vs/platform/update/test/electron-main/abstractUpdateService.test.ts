@@ -20,7 +20,7 @@ import { IProductService } from '../../../product/common/productService.js';
 import { IRequestService } from '../../../request/common/request.js';
 import { IApplicationStorageMainService } from '../../../storage/electron-main/storageMainService.js';
 import { NullTelemetryService } from '../../../telemetry/common/telemetryUtils.js';
-import { DisablementReason, IUpdate, State, StateType } from '../../common/update.js';
+import { AvailableForDownload, DisablementReason, IUpdate, State, StateType } from '../../common/update.js';
 import { AbstractUpdateService, IUpdateURLOptions } from '../../electron-main/abstractUpdateService.js';
 
 class TestMeteredConnectionService extends Disposable implements IMeteredConnectionService {
@@ -90,7 +90,14 @@ class TestUpdateService extends AbstractUpdateService {
 		this._checkCount++;
 	}
 
-	protected override async doDownloadUpdate(): Promise<void> {
+	lastDownload: IUpdate | undefined;
+
+	override fetchUpdate(...args: Parameters<AbstractUpdateService['fetchUpdate']>): Promise<IUpdate | null> {
+		return super.fetchUpdate(...args);
+	}
+
+	protected override async doDownloadUpdate(state: AvailableForDownload): Promise<void> {
+		this.lastDownload = state.update;
 		this._downloadCount++;
 	}
 
@@ -144,7 +151,7 @@ suite('AbstractUpdateService', () => {
 	let requestCount: number;
 	let meteredConnectionService: TestMeteredConnectionService;
 
-	function createService(mode: string, options?: { isBuilt?: boolean; disableUpdates?: boolean; updateUrl?: string; isConnectionMetered?: boolean; meteredConnectionInitialization?: Promise<void>; postInitializeGate?: Promise<void>; supportsUpdateOverwrite?: boolean }): TestUpdateService {
+	function createService(mode: string, options?: { otrionUpdateRepository?: string; isBuilt?: boolean; disableUpdates?: boolean; updateUrl?: string; isConnectionMetered?: boolean; meteredConnectionInitialization?: Promise<void>; postInitializeGate?: Promise<void>; supportsUpdateOverwrite?: boolean }): TestUpdateService {
 		configurationService = new PolicyTestConfigurationService();
 		configurationService.setUserConfiguration('update.mode', mode);
 		requestCount = 0;
@@ -169,6 +176,7 @@ suite('AbstractUpdateService', () => {
 		} as unknown as IRequestService;
 
 		const productService = {
+			otrionUpdateRepository: options?.otrionUpdateRepository,
 			updateUrl: options?.updateUrl ?? 'https://update.example',
 			commit: 'abc123',
 			quality: 'stable',
@@ -280,6 +288,41 @@ suite('AbstractUpdateService', () => {
 		} finally {
 			clock.restore();
 		}
+	});
+
+	test('refreshes an offered release on the hourly check and resolves it again before download', async () => {
+		const clock = sinon.useFakeTimers();
+		const service = createService('default', { otrionUpdateRepository: 'owner/repo' });
+		await service.whenInitialized;
+		await clock.tickAsync(30_000);
+		service.forceState(State.AvailableForDownload({ version: '0.1.18' }));
+		const latest = sinon.stub(service, 'fetchUpdate').resolves({ version: '0.1.19' });
+		await clock.tickAsync(3_600_000);
+		assert.deepStrictEqual(service.state, State.AvailableForDownload({ version: '0.1.19' }));
+		latest.resolves({ version: '0.1.20' });
+		await service.downloadUpdate(true);
+		assert.deepStrictEqual(service.lastDownload, { version: '0.1.20' });
+	});
+
+	test('a delayed offer refresh cannot replace a download check or revive disabled updates', async () => {
+		const service = createService('manual', { otrionUpdateRepository: 'owner/repo' });
+		await service.whenInitialized;
+		service.forceState(State.AvailableForDownload({ version: '0.1.18' }));
+		const first = new DeferredPromise<IUpdate>();
+		const second = new DeferredPromise<IUpdate>();
+		const fetch = sinon.stub(service, 'fetchUpdate');
+		fetch.onFirstCall().returns(first.p);
+		fetch.onSecondCall().returns(second.p);
+		const refresh = service.checkForUpdates(false);
+		const download = service.downloadUpdate(true);
+		await service.downloadUpdate(true);
+		await first.complete({ version: '0.1.19' });
+		await refresh;
+		assert.strictEqual(service.state.type, StateType.CheckingForUpdates);
+		await changeMode(service, 'none');
+		await second.complete({ version: '0.1.20' });
+		await download;
+		assert.deepStrictEqual([fetch.callCount, service.downloadCount, service.state.type], [2, 0, StateType.Disabled]);
 	});
 
 	test('automatic scheduling waits for the initial metered connection state', async () => {

@@ -23,6 +23,7 @@ import { RawContextKey, IContextKey, IContextKeyService, ContextKeyExpr } from '
 import { MenuRegistry, MenuId, registerAction2, Action2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { IHostService } from '../../../services/host/browser/host.js';
+import product from '../../../../platform/product/common/product.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IUserDataSyncEnablementService, IUserDataSyncService, IUserDataSyncStoreManagementService, SyncStatus, UserDataSyncStoreType } from '../../../../platform/userDataSync/common/userDataSync.js';
 import { IsWebContext } from '../../../../platform/contextkey/common/contextkeys.js';
@@ -36,6 +37,10 @@ import { UpdateGlobalActivityBadgeVisibleContext } from '../common/update.js';
 import { ReleaseNotesSource } from './releaseNotesTelemetry.js';
 
 export const CONTEXT_UPDATE_STATE = new RawContextKey<string>('updateState', StateType.Uninitialized);
+export const canCheckForUpdates = ContextKeyExpr.or(
+	CONTEXT_UPDATE_STATE.isEqualTo(StateType.Idle),
+	!isWeb && product.otrionUpdateRepository ? CONTEXT_UPDATE_STATE.isEqualTo(StateType.AvailableForDownload) : undefined
+);
 export const MAJOR_MINOR_UPDATE_AVAILABLE = new RawContextKey<boolean>('majorMinorUpdateAvailable', false);
 
 let releaseNotesManager: ReleaseNotesManager | undefined = undefined;
@@ -86,7 +91,7 @@ export function appendUpdateMenuItems(menuId: MenuId, group: string): void {
 			id: 'update.check',
 			title: nls.localize('checkForUpdates', "Check for Updates...")
 		},
-		when: CONTEXT_UPDATE_STATE.isEqualTo(StateType.Idle)
+		when: canCheckForUpdates
 	});
 
 	MenuRegistry.appendMenuItem(menuId, {

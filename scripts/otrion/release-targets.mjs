@@ -32,6 +32,7 @@ if (mode === 'matrix') {
 		console.log(desktopAsset(target));
 		if (platform === 'darwin') {
 			console.log(`Otrion-${version}-macos-${arch}.zip`);
+			console.log(`Otrion-${version}-macos-${arch}.zip.json`);
 		}
 		console.log(`otrion-reh-${platform}-${arch}.tar.gz`);
 	}

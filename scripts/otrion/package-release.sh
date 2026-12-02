@@ -39,7 +39,10 @@ case "$platform" in
     verify_product "$app/Otrion.app/Contents/Resources/app/product.json"
     codesign --force --deep --sign - "$app/Otrion.app"
     codesign --verify --deep --strict "$app/Otrion.app"
-    ditto -c -k --keepParent "$app/Otrion.app" "$out/Otrion-$version-macos-$arch.zip"
+    zip="Otrion-$version-macos-$arch.zip"
+    ditto -c -k --keepParent "$app/Otrion.app" "$out/$zip"
+    repository=$(node -p "require('./product.json').otrionUpdateRepository")
+    node -e 'console.log(JSON.stringify({ name: process.argv[1], url: process.argv[2] }))' "$version" "https://github.com/$repository/releases/download/v$version/$zip" > "$out/$zip.json"
     ;;
   win32)
     verify_product "$app/resources/app/product.json"

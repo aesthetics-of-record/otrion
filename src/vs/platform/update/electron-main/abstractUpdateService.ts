@@ -324,7 +324,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 			return;
 		}
 
-		if (this.state.type !== StateType.Idle) {
+		if (this.state.type !== StateType.Idle && !(this.githubReleaseUrl && this.state.type === StateType.AvailableForDownload)) {
 			return;
 		}
 		this.setDeferred(false);
@@ -469,12 +469,13 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 
 	private scheduleCheckForUpdates(delay = 60 * 60 * 1000, repeat = true): void {
 		const promise: CancelablePromise<void> = timeout(delay);
-		this.scheduler.value = toDisposable(() => promise.cancel());
+		const scheduled = toDisposable(() => promise.cancel());
+		this.scheduler.value = scheduled;
 
 		promise
 			.then(() => this.checkForUpdates(false))
 			.then(() => {
-				if (repeat) {
+				if (repeat && this.scheduler.value === scheduled) {
 					// Check again after 1 hour
 					this.scheduleCheckForUpdates(60 * 60 * 1000, true);
 				}
@@ -488,6 +489,28 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 
 	async checkForUpdates(explicit: boolean): Promise<void> {
 		this.logService.trace('update#checkForUpdates, state = ', this.state.type);
+
+		const offer = this.state;
+		const url = this.githubReleaseUrl;
+		if (offer.type === StateType.AvailableForDownload && url) {
+			if (explicit) {
+				this.doCheckForUpdates(true);
+			} else if (!this.meteredConnectionService.isConnectionMetered) {
+				try {
+					const update = await this.fetchUpdate(url, 'updateService.refreshOffer', CancellationToken.None);
+					if (this.state === offer) {
+						if (!update) {
+							this.setState(State.Idle(this.getUpdateType()));
+						} else if (update.version !== offer.update.version || update.sha256hash !== offer.update.sha256hash) {
+							this.setState(State.AvailableForDownload(update), { deferred: this._state.deferred });
+						}
+					}
+				} catch (err) {
+					this.logService.warn('update#refreshOffer', err);
+				}
+			}
+			return;
+		}
 
 		if (this.state.type !== StateType.Idle) {
 			return;
@@ -506,7 +529,8 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 	async downloadUpdate(explicit: boolean): Promise<void> {
 		this.logService.trace('update#downloadUpdate, state = ', this.state.type);
 
-		if (this.state.type !== StateType.AvailableForDownload) {
+		const offer = this.state;
+		if (offer.type !== StateType.AvailableForDownload) {
 			return;
 		}
 
@@ -517,7 +541,31 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 		}
 
 		this.setDeferred(false);
-		await this.doDownloadUpdate(this.state);
+		const url = this.githubReleaseUrl;
+		if (!url) {
+			return this.doDownloadUpdate(offer);
+		}
+
+		const checking = State.CheckingForUpdates(explicit);
+		this.setState(checking);
+		try {
+			const update = await this.fetchUpdate(url, 'updateService.checkBeforeDownload', CancellationToken.None);
+			if (this.state !== checking) {
+				return;
+			}
+			if (!update) {
+				this.setState(State.Idle(this.getUpdateType(), undefined, explicit || undefined));
+				return;
+			}
+			if (!this.deferAutomaticDownload(update, explicit)) {
+				await this.doDownloadUpdate(State.AvailableForDownload(update));
+			}
+		} catch (err) {
+			this.logService.error('update#downloadUpdate', err);
+			if (this.state === checking) {
+				this.setState(State.Idle(this.getUpdateType(), explicit ? String(err) : undefined));
+			}
+		}
 	}
 
 	protected async doDownloadUpdate(state: AvailableForDownload): Promise<void> {
