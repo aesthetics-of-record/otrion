@@ -44,6 +44,15 @@ export function activate(context: vscode.ExtensionContext) {
 	let restoreDrafts = true;
 
 	const tabLogos = new Map<AgentId, string>();
+	const spinner = new vscode.ThemeIcon('loading~spin');
+	const editorIcons = new Map<AgentId, vscode.Uri>();
+	function editorIcon(id: string) {
+		const agent = records.get(id)!.agent;
+		if (tabs.get(id)?.busy) { return spinner; }
+		let icon = editorIcons.get(agent);
+		if (!icon) { editorIcons.set(agent, icon = vscode.Uri.joinPath(media, agent + '.svg')); }
+		return icon;
+	}
 	void Promise.all(agentIds.map(async id => {
 		const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(media, id + '.svg'));
 		tabLogos.set(id, Buffer.from(bytes).toString('base64'));
@@ -138,8 +147,10 @@ export function activate(context: vscode.ExtensionContext) {
 		for (const [id, panel] of editors) {
 			const name = title(records.get(id)!);
 			if (panel.title !== name) { panel.title = name; }
+			const icon = editorIcon(id);
+			if (panel.iconPath !== icon) { panel.iconPath = icon; }
 		}
-		const strip = sideIds().map(id => ({ id, title: title(records.get(id)!), agent: agents[records.get(id)!.agent].name, logo: tabLogos.get(records.get(id)!.agent), active: id === active, saved: isSaved(id) }));
+		const strip = sideIds().map(id => ({ id, title: title(records.get(id)!), agent: agents[records.get(id)!.agent].name, logo: tabLogos.get(records.get(id)!.agent), active: id === active, saved: isSaved(id), busy: !!tabs.get(id)?.busy }));
 		const serialized = JSON.stringify(strip);
 		if (serialized !== header) {
 			header = serialized;
@@ -420,7 +431,7 @@ export function activate(context: vscode.ExtensionContext) {
 			editors.set(id, panel);
 			const focus = panel.onDidChangeViewState(refreshUsage);
 			panel.title = title(record);
-			panel.iconPath = vscode.Uri.joinPath(media, record.agent + '.svg');
+			panel.iconPath = editorIcon(id);
 			const listener = bindWebview(panel.webview, id);
 			panel.onDidDispose(() => {
 				focus.dispose();
