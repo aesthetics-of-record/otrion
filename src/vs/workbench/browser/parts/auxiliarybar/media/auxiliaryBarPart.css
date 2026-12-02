@@ -135,3 +135,4 @@
 }
 
 .otrion-session-tab .otrion-agent-icon { flex: none; width: 16px; height: 16px; background: currentColor; mask: center / contain no-repeat; }
+.otrion-session-tab .otrion-session-busy { flex: none; }

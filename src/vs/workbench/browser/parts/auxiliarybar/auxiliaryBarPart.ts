@@ -39,6 +39,9 @@ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { VisibleViewContainersTracker } from '../visibleViewContainersTracker.js';
 import { Extensions } from '../../panecomposite.js';
 import { IToolBarResponsiveBehaviorOptions } from '../../../../base/browser/ui/toolbar/toolbar.js';
+import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
+import { Codicon } from '../../../../base/common/codicons.js';
+import { ThemeIcon } from '../../../../base/common/themables.js';
 
 interface IAuxiliaryBarPartConfiguration {
 	position: ActivityBarPosition;
@@ -161,7 +164,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 		area.prepend(strip);
 		const key = 'otrion.chat.tabs';
 		const keys = new Set([key]);
-		const getTabs = () => this.contextKeyService.getContextKeyValue<{ id: string; title: string; agent: string; logo?: string; active: boolean; saved: boolean }[]>(key) ?? [];
+		const getTabs = () => this.contextKeyService.getContextKeyValue<{ id: string; title: string; agent: string; logo?: string; active: boolean; saved: boolean; busy?: boolean }[]>(key) ?? [];
 		let selected: string | undefined;
 		const render = () => {
 			const tabs = getTabs();
@@ -174,13 +177,20 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 				const button = document.createElement('button');
 				const label = $('span');
 				label.textContent = tab.title;
-				if (tab.logo && /^[a-zA-Z0-9+/]+=*$/.test(tab.logo)) {
+				if (tab.busy) {
+					const spinner = renderIcon(ThemeIcon.modify(Codicon.loading, 'spin'));
+					spinner.classList.add('otrion-session-busy');
+					spinner.setAttribute('aria-hidden', 'true');
+					button.append(spinner);
+				} else if (tab.logo && /^[a-zA-Z0-9+/]+=*$/.test(tab.logo)) {
 					const logo = $('i.otrion-agent-icon');
 					logo.setAttribute('aria-hidden', 'true');
 					logo.style.maskImage = 'url(data:image/svg+xml;base64,' + tab.logo + ')';
 					button.append(logo);
 				}
-				button.setAttribute('aria-label', tab.agent + ' · ' + tab.title);
+				button.setAttribute('aria-label', tab.busy
+					? localize('otrionSessionTabBusy', "{0} · {1}, working", tab.agent, tab.title)
+					: tab.agent + ' · ' + tab.title);
 				button.append(label);
 				button.draggable = true;
 				button.title = tab.agent + ' · ' + tab.title;
