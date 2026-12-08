@@ -63,7 +63,7 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 	private readonly setupMutexName: string;
 
 	private get cachePathSync(): string {
-		const application = this.githubReleaseUrl ? this.productService.applicationName : 'vscode';
+		const application = this.releaseFeed ? this.productService.applicationName : 'vscode';
 		return path.join(tmpdir(), `${application}-${this.productService.quality}-${this.productService.target}-${process.arch}`);
 	}
 
@@ -91,7 +91,7 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 		@IApplicationStorageMainService applicationStorageMainService: IApplicationStorageMainService,
 		@IMeteredConnectionService meteredConnectionService: IMeteredConnectionService,
 	) {
-		super(lifecycleMainService, configurationService, environmentMainService, requestService, logService, productService, telemetryService, applicationStorageMainService, meteredConnectionService, !productService.otrionUpdateRepository);
+		super(lifecycleMainService, configurationService, environmentMainService, requestService, logService, productService, telemetryService, applicationStorageMainService, meteredConnectionService, true);
 
 		this.readyMutexName = `${productService.win32MutexName}-ready`;
 		this.updatingMutexName = `${productService.win32MutexName}-updating`;
@@ -207,8 +207,8 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 	}
 
 	protected buildUpdateFeedUrl(quality: string, commit: string, options?: IUpdateURLOptions): string | undefined {
-		if (this.githubReleaseUrl) {
-			return this.githubReleaseUrl;
+		if (this.releaseFeed) {
+			return this.releaseFeed.url;
 		}
 		let platform = `win32-${process.arch}`;
 
@@ -272,7 +272,7 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 					return Promise.resolve(null);
 				}
 
-				if (updateType === UpdateType.Archive || (this.githubReleaseUrl && checkingFeed)) {
+				if (updateType === UpdateType.Archive || (this.releaseFeed && checkingFeed)) {
 					this.setState(State.AvailableForDownload(update));
 					return Promise.resolve(null);
 				}
@@ -288,7 +288,7 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 					return this.getUpdatePackagePath(update.version).then(updatePackagePath => {
 						return pfs.Promises.exists(updatePackagePath).then(async exists => {
 							if (exists) {
-								if (!this.githubReleaseUrl || !update.sha256hash) {
+								if (!this.releaseFeed || !update.sha256hash) {
 									return updatePackagePath;
 								}
 								try {
@@ -390,7 +390,7 @@ export class Win32UpdateService extends AbstractUpdateService implements IRelaun
 	}
 
 	protected override async doDownloadUpdate(state: AvailableForDownload): Promise<void> {
-		if (this.githubReleaseUrl && this.productService.target === 'user' && this.getUpdateType() === UpdateType.Setup) {
+		if (this.releaseFeed && this.productService.target === 'user' && this.getUpdateType() === UpdateType.Setup) {
 			this.runUpdateRequest(true, state.update);
 			return;
 		}

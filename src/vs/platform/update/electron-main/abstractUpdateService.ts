@@ -22,7 +22,7 @@ import { StorageScope, StorageTarget } from '../../storage/common/storage.js';
 import { IApplicationStorageMainService } from '../../storage/electron-main/storageMainService.js';
 import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 import { AvailableForDownload, DisablementReason, IQuitAndInstallOptions, IUpdate, IUpdateService, State, StateType, UpdateType } from '../common/update.js';
-import { getGitHubReleaseUrl, IGitHubRelease, selectGitHubReleaseUpdate } from './githubReleaseUpdate.js';
+import { GitHubReleaseFeed } from './githubReleaseUpdate.js';
 
 const LAST_KNOWN_VERSION_STORAGE_KEY = 'abstractUpdateService/lastKnownVersion';
 
@@ -107,6 +107,8 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 	declare readonly _serviceBrand: undefined;
 
 	protected quality: string | undefined;
+	protected readonly releaseFeed: GitHubReleaseFeed | undefined;
+	private readonly supportsUpdateOverwrite: boolean;
 
 	private _state: IInternalUpdateState = { state: State.Uninitialized, deferred: false };
 	protected _overwrite: boolean = false;
@@ -171,9 +173,11 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 		@ITelemetryService protected readonly telemetryService: ITelemetryService,
 		@IApplicationStorageMainService protected readonly applicationStorageMainService: IApplicationStorageMainService,
 		@IMeteredConnectionService protected readonly meteredConnectionService: IMeteredConnectionService,
-		protected readonly supportsUpdateOverwrite: boolean,
+		supportsUpdateOverwrite: boolean,
 	) {
 		super();
+		this.releaseFeed = GitHubReleaseFeed.fromProduct(productService);
+		this.supportsUpdateOverwrite = supportsUpdateOverwrite && !productService.otrionUpdateRepository;
 
 		lifecycleMainService.when(LifecycleMainPhase.AfterWindowOpen)
 			.finally(() => this.initialize());
@@ -204,7 +208,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 			return;
 		}
 
-		if ((!this.productService.updateUrl && !this.githubReleaseUrl) || !this.productService.commit) {
+		if ((!this.productService.updateUrl && !this.releaseFeed) || !this.productService.commit) {
 			this.setDisabledPermanently(DisablementReason.MissingConfiguration);
 			this.logService.info('update#ctor - updates are disabled as there is no update URL');
 			return;
@@ -324,7 +328,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 			return;
 		}
 
-		if (this.state.type !== StateType.Idle && !(this.githubReleaseUrl && this.state.type === StateType.AvailableForDownload)) {
+		if (this.state.type !== StateType.Idle && !(this.releaseFeed && this.state.type === StateType.AvailableForDownload)) {
 			return;
 		}
 		this.setDeferred(false);
@@ -444,27 +448,15 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 	}
 
 	private getProductQuality(updateMode: string): string | undefined {
-		return updateMode === 'none' ? undefined : this.productService.quality ?? (this.githubReleaseUrl ? 'stable' : undefined);
-	}
-
-	protected get githubReleaseUrl(): string | undefined {
-		return getGitHubReleaseUrl(this.productService.otrionUpdateRepository);
+		return updateMode === 'none' ? undefined : this.productService.quality ?? (this.releaseFeed ? 'stable' : undefined);
 	}
 
 	protected async fetchUpdate(url: string, callSite: string, token: CancellationToken, pendingVersion?: string): Promise<IUpdate | null> {
-		const repository = this.productService.otrionUpdateRepository;
-		if (!repository || url !== this.githubReleaseUrl) {
-			const headers = getUpdateRequestHeaders(this.productService.version);
-			return asJson<IUpdate>(await this.requestService.request({ url, headers, callSite }, token));
+		if (this.releaseFeed?.url === url) {
+			return this.releaseFeed.fetch(this.requestService, callSite, token, pendingVersion);
 		}
-
-		const headers = { 'Accept': 'application/vnd.github+json', 'User-Agent': `Otrion/${this.productService.otrionVersion}` };
-		const context = await this.requestService.request({ url, headers, timeout: 10000, callSite }, token);
-		if (context.res.statusCode === 404) {
-			return null;
-		}
-		const release = await asJson<IGitHubRelease>(context);
-		return selectGitHubReleaseUpdate(repository, pendingVersion ?? this.productService.otrionVersion ?? '', process.platform, process.arch, release);
+		const headers = getUpdateRequestHeaders(this.productService.version);
+		return asJson<IUpdate>(await this.requestService.request({ url, headers, callSite }, token));
 	}
 
 	private scheduleCheckForUpdates(delay = 60 * 60 * 1000, repeat = true): void {
@@ -491,7 +483,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 		this.logService.trace('update#checkForUpdates, state = ', this.state.type);
 
 		const offer = this.state;
-		const url = this.githubReleaseUrl;
+		const url = this.releaseFeed?.url;
 		if (offer.type === StateType.AvailableForDownload && url) {
 			if (explicit) {
 				this.doCheckForUpdates(true);
@@ -541,7 +533,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 		}
 
 		this.setDeferred(false);
-		const url = this.githubReleaseUrl;
+		const url = this.releaseFeed?.url;
 		if (!url) {
 			return this.doDownloadUpdate(offer);
 		}
@@ -731,7 +723,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 			return undefined;
 		}
 
-		const url = this.githubReleaseUrl ?? this.buildUpdateFeedUrl(this.quality, commit ?? this.productService.commit!, { internalOrg: this.getInternalOrg() });
+		const url = this.releaseFeed?.url ?? this.buildUpdateFeedUrl(this.quality, commit ?? this.productService.commit!, { internalOrg: this.getInternalOrg() });
 
 		if (!url) {
 			return undefined;
@@ -741,7 +733,7 @@ export abstract class AbstractUpdateService extends Disposable implements IUpdat
 		this.logService.trace('update#isLatestVersion() - checking update server', { url, headers });
 
 		try {
-			if (url === this.githubReleaseUrl) {
+			if (url === this.releaseFeed?.url) {
 				return !await this.fetchUpdate(url, 'updateService.isLatestVersion', token, commit);
 			}
 			const context = await this.requestService.request({ url, headers, callSite: 'updateService.isLatestVersion' }, token);

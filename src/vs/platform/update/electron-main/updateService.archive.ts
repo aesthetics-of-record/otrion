@@ -50,13 +50,13 @@ export class ArchiveUpdateService extends AbstractUpdateService {
 	}
 
 	protected override async postInitialize(): Promise<void> {
-		if (process.platform === 'linux' && this.githubReleaseUrl && this.productService.otrionVersion) {
+		if (process.platform === 'linux' && this.releaseFeed && this.productService.otrionVersion) {
 			this.linuxRoot = await getLinuxInstallRoot(process.execPath, this.productService.otrionVersion);
 		}
 	}
 
 	protected buildUpdateFeedUrl(quality: string, commit: string, options?: IUpdateURLOptions): string {
-		return this.githubReleaseUrl ?? createUpdateURL(this.productService.updateUrl!, `linux-${process.arch}`, quality, commit, options);
+		return this.releaseFeed?.url ?? createUpdateURL(this.productService.updateUrl!, `linux-${process.arch}`, quality, commit, options);
 	}
 
 	protected doCheckForUpdates(explicit: boolean, _pendingCommit?: string): void {
@@ -101,7 +101,7 @@ export class ArchiveUpdateService extends AbstractUpdateService {
 		}
 		// Use the download URL if available as we don't currently detect the package type that was
 		// installed and the website download page is more useful than the tarball generally.
-		const url = this.githubReleaseUrl ? state.update.url : this.productService.downloadUrl || state.update.url;
+		const url = this.releaseFeed ? state.update.url : this.productService.downloadUrl || state.update.url;
 		if (url) {
 			await this.nativeHostMainService.openExternal(undefined, url);
 		}

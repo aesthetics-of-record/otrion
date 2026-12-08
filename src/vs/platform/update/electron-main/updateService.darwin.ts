@@ -46,7 +46,7 @@ export class DarwinUpdateService extends AbstractUpdateService implements IRelau
 		@IApplicationStorageMainService applicationStorageMainService: IApplicationStorageMainService,
 		@IMeteredConnectionService meteredConnectionService: IMeteredConnectionService,
 	) {
-		super(lifecycleMainService, configurationService, environmentMainService, requestService, logService, productService, telemetryService, applicationStorageMainService, meteredConnectionService, !productService.otrionUpdateRepository);
+		super(lifecycleMainService, configurationService, environmentMainService, requestService, logService, productService, telemetryService, applicationStorageMainService, meteredConnectionService, true);
 
 		lifecycleMainService.setRelaunchHandler(this);
 	}
@@ -98,9 +98,7 @@ export class DarwinUpdateService extends AbstractUpdateService implements IRelau
 
 	protected buildUpdateFeedUrl(quality: string, commit: string, options?: IUpdateURLOptions): string | undefined {
 		const assetID = this.productService.darwinUniversalAssetId ?? (process.arch === 'x64' ? 'darwin' : 'darwin-arm64');
-		const url = this.githubReleaseUrl
-			? `https://update.electronjs.org/${this.productService.otrionUpdateRepository}/darwin-${process.arch}/${this.productService.otrionVersion}`
-			: createUpdateURL(this.productService.updateUrl!, assetID, quality, commit, options);
+		const url = this.releaseFeed?.macFeedUrl() ?? createUpdateURL(this.productService.updateUrl!, assetID, quality, commit, options);
 		const headers = getUpdateRequestHeaders(this.productService.version);
 		try {
 			this.logService.trace('update#buildUpdateFeedUrl - setting feed URL for Electron autoUpdater', { url, assetID, quality, commit, headers });
@@ -129,9 +127,9 @@ export class DarwinUpdateService extends AbstractUpdateService implements IRelau
 			return;
 		}
 
-		const autoDownload = !this.githubReleaseUrl && (explicit || !this.meteredConnectionService.isConnectionMetered);
+		const autoDownload = !this.releaseFeed && (explicit || !this.meteredConnectionService.isConnectionMetered);
 		if (!autoDownload) {
-			void this.checkUpdateFeed(this.githubReleaseUrl ?? url, pendingCommit);
+			void this.checkUpdateFeed(this.releaseFeed?.url ?? url, pendingCommit);
 			return;
 		}
 
@@ -176,7 +174,7 @@ export class DarwinUpdateService extends AbstractUpdateService implements IRelau
 			return;
 		}
 
-		if (this.githubReleaseUrl && update.productVersion) {
+		if (this.releaseFeed && update.productVersion) {
 			const version = update.productVersion.replace(/^v/, '');
 			update = { ...update, version, productVersion: version };
 		}
@@ -199,9 +197,9 @@ export class DarwinUpdateService extends AbstractUpdateService implements IRelau
 
 	protected override async doDownloadUpdate(state: AvailableForDownload): Promise<void> {
 		// Rebuild feed URL and trigger download via Electron's auto-updater
-		if (this.githubReleaseUrl) {
+		if (this.releaseFeed) {
 			// The release publishes a Squirrel feed beside its signed ZIP for this architecture.
-			electron.autoUpdater.setFeedURL({ url: state.update.url + '.json' });
+			electron.autoUpdater.setFeedURL({ url: this.releaseFeed.macFeedUrl(state.update) });
 		} else {
 			this.buildUpdateFeedUrl(this.quality!, state.update.version, { internalOrg: this.getInternalOrg() });
 		}
