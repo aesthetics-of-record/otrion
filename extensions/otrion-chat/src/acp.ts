@@ -39,7 +39,8 @@ export interface SessionUpdate {
 	content?: ContentBlock | ToolContent[];
 }
 
-export type PromptPart = { type: 'image'; mimeType: string; data: string } | { type: 'text'; text: string } | { type: 'resource_link'; uri: string; name: string };
+export type PromptPart = { type: 'image'; mimeType: string; data: string } | { type: 'text'; text: string } | { type: 'resource_link'; uri: string; name: string }
+	| { type: 'resource'; resource: { uri: string; text: string } };
 
 export interface AgentSessionInfo {
 	sessionId: string;
@@ -84,7 +85,7 @@ interface AcpResult {
 	configOptions?: unknown;
 	modes?: { currentModeId: string; availableModes: { id: string; name: string; description?: string }[] };
 	models?: { currentModelId: string; availableModels: { modelId: string; name: string; description?: string }[] };
-	agentCapabilities?: { promptCapabilities?: { image?: boolean }; loadSession?: boolean; sessionCapabilities?: { list?: object } };
+	agentCapabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean }; loadSession?: boolean; sessionCapabilities?: { list?: object } };
 	protocolVersion?: number;
 	sessionId?: string;
 	stopReason?: string;
@@ -131,6 +132,8 @@ export class AcpClient {
 	}
 
 	supportsImages = false;
+	/** Whether prompts can include file contents as embedded resources. */
+	supportsEmbeddedContext = false;
 	supportsSteering = false;
 
 	async #initialize(version: string, timeout = 30_000) {
@@ -147,6 +150,7 @@ export class AcpClient {
 		}
 		this.supportsSteering = result._meta?.steering?.supported === true;
 		this.supportsImages = result.agentCapabilities?.promptCapabilities?.image === true;
+		this.supportsEmbeddedContext = result.agentCapabilities?.promptCapabilities?.embeddedContext === true;
 		return result;
 	}
 

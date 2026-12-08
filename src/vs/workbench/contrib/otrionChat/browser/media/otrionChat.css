@@ -1,0 +1,31 @@
+/* Copyright (c) Otrion contributors. Licensed under the MIT License. */
+
+.monaco-editor .otrion-add-to-chat {
+	display: flex;
+	align-items: center;
+	gap: var(--vscode-spacing-size80);
+	padding: var(--vscode-spacing-size40) var(--vscode-spacing-size80) var(--vscode-spacing-size40) var(--vscode-spacing-size120);
+	border: var(--vscode-strokeThickness) solid var(--vscode-editorWidget-border, transparent);
+	border-radius: var(--vscode-cornerRadius-large);
+	background-color: var(--vscode-editorWidget-background);
+	color: var(--vscode-editorWidget-foreground);
+	box-shadow: var(--vscode-shadow-md);
+	font-size: var(--vscode-fontSize-body1);
+	line-height: normal;
+	white-space: nowrap;
+	cursor: pointer;
+	z-index: 100;
+}
+
+.monaco-editor .otrion-add-to-chat:hover {
+	background-image: linear-gradient(var(--vscode-toolbar-hoverBackground), var(--vscode-toolbar-hoverBackground));
+}
+
+.monaco-editor .otrion-add-to-chat-keybinding {
+	padding: 0 var(--vscode-spacing-size40);
+	border: var(--vscode-strokeThickness) solid var(--vscode-keybindingLabel-border, transparent);
+	border-radius: var(--vscode-cornerRadius-small);
+	background-color: var(--vscode-keybindingLabel-background);
+	color: var(--vscode-keybindingLabel-foreground);
+	font-size: var(--vscode-fontSize-label1);
+}

@@ -7,10 +7,32 @@ import * as vscode from 'vscode';
 import { AcpClient, AuthenticationRequired, type PromptPart, type SessionUpdate } from './acp';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
-import { applyTranscriptUpdate, type ChatMessage, type MessagePart } from './transcript';
+import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { reviewEdit } from './editReview';
 
 class AgentSetupError extends Error {}
+
+/**
+ * Replaces mentions of selected lines with the lines themselves, as they read in the editor now.
+ * Agents that do not accept embedded resources get the same context as text.
+ */
+function withSelections(parts: PromptPart[], embedded: boolean) {
+	return Promise.all(parts.map(async (part): Promise<PromptPart> => {
+		const lines = part.type === 'resource_link' ? mentionedLines(part.uri) : undefined;
+		if (part.type !== 'resource_link' || !lines) { return part; }
+		try {
+			const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(part.uri).with({ fragment: '' }));
+			if (lines[0] > document.lineCount) { return part; }
+			const last = document.lineAt(Math.min(lines[1], document.lineCount) - 1).range.end;
+			const text = document.getText(new vscode.Range(lines[0] - 1, 0, last.line, last.character));
+			return embedded ? { type: 'resource', resource: { uri: part.uri, text } }
+				: { type: 'text', text: '\n<context ref="' + part.uri + '">\n' + text + '\n</context>\n' };
+		} catch {
+			// A deleted or unreadable file stays a mention the agent can try to open.
+			return part;
+		}
+	}));
+}
 
 interface Turn {
 	activity: string;
@@ -396,12 +418,14 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				images.push({ label: typeof part.name === 'string' && part.name ? part.name : 'Image', image: 'data:' + part.mimeType + ';base64,' + part.data });
 			} else if (part?.type === 'resource_link' && typeof part.uri === 'string' && part.uri.startsWith('file://')) {
 				const uri = vscode.Uri.parse(part.uri);
-				const link = { type: 'resource_link', uri: pathToFileURL(uri.fsPath).href, name: basename(uri.fsPath) || uri.fsPath } as const;
+				const lines = mentionedLines(part.uri);
+				const link = { type: 'resource_link', uri: pathToFileURL(uri.fsPath).href + (lines ? '#' + lineFragment(...lines) : ''),
+					name: mentionName(basename(uri.fsPath) || uri.fsPath, lines) } as const;
 				parts.push(link);
 				mentions.push({ ...link, folder: part.folder === true });
 			}
 		}
-		const text = parts.map(part => part.type === 'text' ? part.text : part.type === 'image' ? '' : '@' + part.name).join('');
+		const text = parts.map(part => part.type === 'text' ? part.text : part.type === 'resource_link' ? '@' + part.name : '').join('');
 		if (!text.trim() && !images.length) { return; }
 		const pendingMessage: ChatMessage = { role: 'You', text };
 		if (mentions.some(part => part.type === 'resource_link')) { pendingMessage.parts = mentions; }
@@ -461,7 +485,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			active.activity = 'Working';
 			void rememberOptions();
 			snapshot();
-			const result = await session.prompt(parts);
+			const result = await session.prompt(await withSelections(parts, session.supportsEmbeddedContext));
 			if (result?.stopReason === 'end_turn') {
 				advance = true;
 				delete record.recordedModel;
@@ -512,7 +536,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (!turn.prompting || turn.cancelled || !session?.supportsSteering) { return; }
 		const prompt = preparePrompt(item.input);
 		if (!prompt) { return; }
-		steering = session.steer(prompt.parts).then(outcome => {
+		steering = withSelections(prompt.parts, session.supportsEmbeddedContext).then(parts => session.steer(parts)).then(outcome => {
 			if (outcome === 'injected') {
 				record.updatedAt = new Date().toISOString();
 				removeQueued(id);

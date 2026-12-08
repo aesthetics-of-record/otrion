@@ -2,6 +2,7 @@
 
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { agents, agentLocation, AgentStore, allowed, isAgent, type AgentId } from './agents';
 import { agentIds, retiredAgents } from './agentCatalog';
 import { SessionHistory } from './history';
@@ -9,7 +10,7 @@ import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
 import { chatHtml } from './chatHtml';
 import { createSession, type SessionRecord } from './chatSession';
-import type { ChatMessage } from './transcript';
+import { lineFragment, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { TranscriptStore } from './transcriptStore';
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
@@ -191,6 +192,45 @@ export function activate(context: vscode.ExtensionContext) {
 			return;
 		}
 		void view.webview.postMessage({ type: 'sessionMenu', menu, items, home });
+	}
+
+	/** Selections waiting for the chat view to load before they join the composer. */
+	let pendingComposer: MessagePart[] | undefined;
+	function presentComposer() {
+		if (!ready || !view || !pendingComposer) { return; }
+		const parts = pendingComposer;
+		pendingComposer = undefined;
+		void view.webview.postMessage({ type: 'focusComposer', tabId: active, parts: active ? parts : [] });
+	}
+
+	/** The enabled agent of the most recently updated session, or the first enabled agent. */
+	async function recentAgent() {
+		const { available } = await agentChoices();
+		const ids = new Set(available.map(({ id }) => id));
+		const sessions = [...records.values()].filter(record => ids.has(record.agent));
+		sessions.sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0));
+		return sessions[0]?.agent ?? available[0]?.id;
+	}
+
+	/** Reveals the composer, adding lines of `file` first. Cmd+L and Ctrl+L in an editor call this. */
+	async function focusComposer(file?: unknown, lines?: unknown) {
+		const parts: MessagePart[] = [];
+		if (file instanceof vscode.Uri && file.scheme === 'file' && Array.isArray(lines) && vscode.workspace.isTrusted) {
+			for (const range of lines) {
+				const [start, end] = Array.isArray(range) ? range : [];
+				if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 1 && end >= start) {
+					parts.push({ type: 'resource_link', uri: file.with({ fragment: lineFragment(start, end) }).toString(), name: mentionName(basename(file.fsPath), [start, end]), folder: false });
+				}
+			}
+		}
+		if (parts.length && !active) {
+			// Selections need a session. Start one with the agent used last.
+			const agent = await recentAgent();
+			if (agent && !active) { add(agent); }
+		}
+		pendingComposer = [...pendingComposer ?? [], ...parts];
+		await vscode.commands.executeCommand('otrion.chat.focus');
+		presentComposer();
 	}
 
 	async function requestMenu(menu: 'new' | 'history', home = false) {
@@ -382,10 +422,15 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 				}
 				if (tab) { tab.resync(); void presentMenu(); } else { void empty().then(presentMenu); }
+				presentComposer();
 				return;
 			}
 			if (!editorId && message?.type === 'sessionsSidebarVisible') {
 				void vscode.commands.executeCommand('setContext', 'otrion.chat.sessionsSidebarOpen', message.open === true);
+				return;
+			}
+			if (!editorId && message?.type === 'toggleChat') {
+				void vscode.commands.executeCommand('otrion.chat.toggle');
 				return;
 			}
 			if (!editorId && message?.type === 'endHistory') {
@@ -521,6 +566,7 @@ export function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(vscode.commands.registerCommand('otrion.chat.new', () => requestMenu('new')),
 	vscode.commands.registerCommand('otrion.chat.toggleSessions', () => view?.webview.postMessage({ type: 'toggleSessions' })),
 	vscode.commands.registerCommand('otrion.chat.history', () => requestMenu('history')),
+	vscode.commands.registerCommand('_otrion.chat.focusComposer', focusComposer),
 	vscode.commands.registerCommand('otrion.chat.activateTab', open),
 	vscode.commands.registerCommand('otrion.chat.closeTab', close),
 	vscode.workspace.onDidGrantWorkspaceTrust(() => {
