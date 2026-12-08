@@ -42,6 +42,7 @@ interface SessionMetadata {
 let metadata: SessionMetadata = { options: [], configuring: false, connected: false };
 const modelButton = element<HTMLButtonElement>('model');
 const contextButton = element<HTMLButtonElement>('context');
+const contextPanel = element('context-panel');
 const optionRows = element('model-options');
 let renderedOptions = '';
 
@@ -326,13 +327,7 @@ document.addEventListener('keydown', event => {
 	items[next].focus();
 });
 
-const contextPanel = element('context-panel');
-let contextPinned = false;
-let contextTimer: number | undefined;
-
 function showPanel(which?: 'model' | 'context' | 'mode') {
-	clearTimeout(contextTimer);
-	contextPinned = false;
 	hideSuggestions();
 	if (!sessionMenu.hidden && menuKind === 'history') { post({ type: 'endHistory' }); }
 	sessionMenu.hidden = true;
@@ -353,37 +348,45 @@ function openSettingsMenu(id: 'model' | 'mode') {
 }
 modelButton.addEventListener('click', () => openSettingsMenu('model'));
 modeButton.addEventListener('click', () => openSettingsMenu('mode'));
-element('attach').addEventListener('click', () => requestResources({ type: 'attach' }));
-contextButton.addEventListener('pointerenter', event => {
-	if (event.pointerType === 'touch') { return; }
-	clearTimeout(contextTimer);
-	if (contextPanel.hidden && !document.querySelector('.popover:not([hidden])')) {
-		contextTimer = window.setTimeout(() => showPanel('context'), 150);
-	}
+window.addEventListener('blur', () => {
+	if (!element('model-panel').hidden || !contextPanel.hidden) { showPanel(); }
 });
-contextPanel.addEventListener('pointerenter', () => clearTimeout(contextTimer));
-for (const target of [contextButton, contextPanel]) {
-	target.addEventListener('pointerleave', () => {
-		clearTimeout(contextTimer);
-		if (!contextPinned && !contextPanel.hidden) {
-			contextTimer = window.setTimeout(() => showPanel(), 160);
-		}
+contextButton.addEventListener('click', event => {
+	const opening = contextPanel.hidden;
+	showPanel(opening ? 'context' : undefined);
+	// Keyboard activation reports no clicks; move focus into the menu so arrow keys work.
+	if (opening && !event.detail) { contextPanel.querySelector<HTMLButtonElement>('button:enabled')?.focus(); }
+});
+/** Types a suggestion trigger where the caret was, so the composer offers files or commands. */
+function insertTrigger(trigger: '@' | '/') {
+	if (trigger === '/') {
+		// Commands are only recognized at the start of the message.
+		const start = document.createRange();
+		start.setStart(input, 0);
+		placeRange(input, start);
+	} else {
+		placeRange(input, lastCaret);
+	}
+	const caret = currentRange(input);
+	let previous: string | undefined;
+	if (caret) {
+		// The caret can sit on the input itself rather than in a text node.
+		const before = document.createRange();
+		before.setStart(input, 0);
+		before.setEnd(caret.startContainer, caret.startOffset);
+		previous = before.toString().at(-1);
+	}
+	document.execCommand('insertText', false, trigger === '@' && previous && !/\s/.test(previous) ? ' @' : trigger);
+}
+for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data-add]')) {
+	item.addEventListener('click', () => {
+		showPanel();
+		const action = item.dataset.add;
+		if (action === 'image') { element('image-picker').click(); }
+		else if (action === 'attach' || action === 'folder') { requestResources({ type: 'attach', folder: action === 'folder' }); }
+		else { insertTrigger(action === 'mention' ? '@' : '/'); }
 	});
 }
-function leaveContextView() {
-	clearTimeout(contextTimer);
-	if (!contextPinned && !contextPanel.hidden) { showPanel(); }
-}
-window.addEventListener('blur', () => {
-	if (!element('model-panel').hidden) { showPanel(); }
-	else { leaveContextView(); }
-});
-document.addEventListener('mouseout', event => { if (!event.relatedTarget) { leaveContextView(); } });
-contextButton.addEventListener('click', () => {
-	const open = !contextPinned;
-	showPanel(open ? 'context' : undefined);
-	contextPinned = open;
-});
 document.addEventListener('pointerdown', event => {
 	if (!(event.target instanceof Element) || event.target.closest('.popover, #model, #mode, #context, #home-new')) { return; }
 	if (input.contains(event.target) && element('model-panel').hidden && element('mode-panel').hidden) { return; }
@@ -411,8 +414,9 @@ function updateComposer() {
 	composerPlaceholder.hidden = readDraft(input).length > 0;
 	// Messages sent during an option change wait for it in the session.
 	send.disabled = readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
-	element<HTMLButtonElement>('attach-image').disabled = readingImages || !allowed || !trusted || !loaded;
-	element<HTMLButtonElement>('attach').disabled = !allowed || !trusted || !loaded;
+	for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data-add]')) {
+		item.disabled = !allowed || !trusted || !loaded || (item.dataset.add === 'image' && readingImages);
+	}
 	stopButton.hidden = !busy;
 	modeButton.disabled = modelButton.disabled = !allowed || !trusted || connectionIssue === 'setup';
 }
@@ -953,7 +957,6 @@ async function addImages(files: File[]) {
 	}
 }
 const imagePicker = element<HTMLInputElement>('image-picker');
-element('attach-image').addEventListener('click', () => imagePicker.click());
 imagePicker.addEventListener('change', () => {
 	placeRange(input, lastCaret);
 	void addImages(Array.from(imagePicker.files ?? []));

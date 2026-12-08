@@ -115,21 +115,21 @@
 					"items": { "type": "string" },
 					"default": [],
 					"scope": "machine",
-					"description": "Additional ACP agents enabled in Otrion Settings on this host."
+					"description": "Antigravity and Grok Build when they are enabled in Otrion Settings on this host."
 				},
 				"otrion.chat.usageProviders": {
 					"type": "object",
 					"additionalProperties": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
 					"default": {},
 					"scope": "machine",
-					"markdownDescription": "Link an enabled agent to its billing provider configured in the CodexBar CLI on this host. For example, `{ \"antigravity\": \"antigravity\", \"qwen-code\": \"qwencloud\", \"goose\": \"openrouter\" }`. Linked accounts are labeled CodexBar in usage details."
+					"markdownDescription": "Link an enabled agent to its billing provider configured in the CodexBar CLI on this host. For example, `{ \"antigravity\": \"antigravity\" }`. Linked accounts are labeled CodexBar in usage details."
 				},
 				"otrion.chat.agentPaths": {
 					"type": "object",
 					"additionalProperties": { "type": "string" },
 					"default": {},
 					"scope": "machine",
-					"description": "Override an additional ACP agent executable by its catalog ID."
+					"markdownDescription": "Override the Antigravity or Grok Build executable, keyed by `antigravity` or `grok`."
 				},
 				"otrion.chat.codexAcpPath": {
 					"type": "string",

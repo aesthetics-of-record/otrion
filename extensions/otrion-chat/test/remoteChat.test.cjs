@@ -14,19 +14,17 @@ const { pathToFileURL } = require('node:url');
 const extension = path.resolve(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'));
 const windows = process.platform === 'win32';
 
-test('Managed versions retain prior installations and order Pi and Cursor releases', () => {
+test('Managed versions retain prior installations and skip Grok Build releases before 2.0', () => {
 	const { agentIds } = require(path.join(extension, 'out', 'agentCatalog.js'));
-	const { bundledVersion, parseInstalledVersion, versionKey, isNewer } = require(path.join(extension, 'out', 'agentUpdates.js'));
+	const { bundledVersion, parseInstalledVersion, isNewer } = require(path.join(extension, 'out', 'agentUpdates.js'));
 	for (const id of agentIds) {
 		const release = bundledVersion(id);
-		assert.deepEqual(parseInstalledVersion(id, versionKey(release)), release);
+		assert.deepEqual(parseInstalledVersion(id, release.version), release);
 		assert.equal(parseInstalledVersion(id, 'install-tmp'), undefined);
-		assert.equal(isNewer(id, release, release), false);
+		assert.equal(isNewer(release, release), false);
 	}
-	assert.equal(isNewer('pi', { version: '0.0.34', runtime: '1.10.0' }, { version: '0.0.34', runtime: '1.9.0' }), true);
-	assert.equal(isNewer('pi', { version: '0.0.35', runtime: '1.5.0' }, { version: '0.0.34', runtime: '1.6.0' }), false);
-	assert.equal(isNewer('grok', { version: '1.0.92' }, { version: '1.0.93' }), false);
-	assert.equal(isNewer('cursor', { version: '2026.11.20-00aabbb' }, { version: '2026.11.19-fffffff' }), true);
+	assert.equal(parseInstalledVersion('grok', '1.0.93'), undefined);
+	assert.equal(isNewer({ version: '2.0.10' }, { version: '2.0.9' }), true);
 });
 
 test('Replayed user messages keep mentioned files as parts', () => {
@@ -90,6 +88,37 @@ test('Antigravity checks the native download and isolates Gemini key settings', 
 	} finally { await fs.rm(home, { recursive: true, force: true }); }
 });
 
+test('Grok Build installs the unified build after checking its decompressed digest', async () => {
+	const { installGrok, latestGrokRelease } = require(path.join(extension, 'out', 'grok.js'));
+	const { createHash } = require('node:crypto');
+	const { gzipSync } = require('node:zlib');
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-grok-test-'));
+	try {
+		const binary = Buffer.from('grok build');
+		const digest = createHash('sha256').update(binary).digest('hex');
+		const feed = async url => {
+			// The primary feed is down, so the release comes from its mirror.
+			if (new URL(url).hostname === 'x.ai') { return new Response(null, { status: 503 }); }
+			const name = new URL(url).pathname.split('/').pop();
+			if (name === 'latest' || name === 'latest-windows') { return new Response('2.0.16\n'); }
+			if (name.endsWith('.sha256')) { return new Response(digest + '  ' + name.slice(0, -'.sha256'.length) + '\n'); }
+			return new Response(gzipSync(binary));
+		};
+		const release = await latestGrokRelease(feed);
+		assert.equal(release.version, '2.0.16');
+		assert.match(release.archive.url, /^https:\/\/storage\.googleapis\.com\/grok-build-public-artifacts\/cli\/unified\/agent-host-2\.0\.16-[a-z]+-[a-z0-9_]+(\.exe)?\.gz$/);
+		assert.equal(release.archive.digest, digest);
+		const staging = path.join(root, 'install');
+		await fs.mkdir(staging);
+		await installGrok(staging, feed, release.archive);
+		assert.deepEqual(await fs.readFile(path.join(staging, windows ? 'grok.exe' : 'grok')), binary);
+		const tampered = path.join(root, 'tampered');
+		await fs.mkdir(tampered);
+		await assert.rejects(installGrok(tampered, async () => new Response(gzipSync(Buffer.from('tampered')))), /SHA-256/);
+		assert.deepEqual(await fs.readdir(tampered), ['download']);
+	} finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
 test('Settings probes use the authentication signal for each ACP agent', async () => {
 	const { AcpClient } = require(path.join(extension, 'out', 'acp.js'));
 	const adapter = `
@@ -115,53 +144,22 @@ test('Settings probes use the authentication signal for each ACP agent', async (
 			probe('grok', { ...capabilities, authMethods: [{ id: 'grok.com', name: 'Grok' }], _meta: { defaultAuthMethodId } }, success)),
 	]);
 	assert.deepEqual(status, ['Signed out', 'Signed in', 'Unknown', 'Signed out', 'Signed in', 'CLI API key', 'Unknown']);
-	const loadable = { agentCapabilities: { loadSession: true } };
-	for (const [id, code, data, message] of [
-		['cline', -32002, { uri: '$session' }, 'Resource not found'],
-		['github-copilot-cli', -32002, { uri: 'Session $session not found' }, 'Resource not found'],
-		['kimi-code', -32602, { sessionId: '$session' }, 'Invalid params: Unknown sessionId: $session'],
-	]) {
-		const lookup = error => probe(id, loadable, success, { 'session/load': { error } });
-		assert.deepEqual(await Promise.all([
-			lookup({ code, data, message }),
-			lookup({ code: -32000, message: 'Authentication required' }),
-			lookup({ code, data: {}, message: 'Unrelated error' }),
-		]), ['Signed in', 'Signed out', 'Unknown']);
-	}
-	const goose = (defaults, entries) => probe('goose', {}, success, {
-		'_goose/unstable/defaults/read': { result: defaults }, '_goose/unstable/providers/list': { result: { entries } },
-	});
-	const defaults = { providerId: 'openai', modelId: 'gpt-4o' };
-	assert.deepEqual(await Promise.all([goose({}, []), goose(defaults, [{ providerId: 'openai', configured: true }]),
-		goose(defaults, [{ providerId: 'openai', configured: false }]), goose(defaults, [])]),
-		['Provider setup required', 'Provider configured', 'Provider setup required', 'Unknown']);
-	const preflight = (state, hasToken) => probe('qwen-code', {}, success, { 'qwen/status/workspace/preflight': {
-		result: { cells: [{ kind: 'auth', status: state, detail: { hasToken } }] }
-	} });
-	assert.deepEqual(await Promise.all([preflight('ok', true), preflight('warning', false), preflight('unknown', 'unknown')]),
-		['CLI credentials configured', 'Signed out', 'Check account with /doctor']);
 });
 
-test('ACP agents can offer legacy session options and protocol sign-in methods', async () => {
+test('ACP agents can offer legacy session options after authentication', async () => {
 	const { AcpClient, AuthenticationRequired } = require(path.join(extension, 'out', 'acp.js'));
 	const adapter = `
 		const assert = require('node:assert/strict');
-		let signedIn = false;
+		let attempts = 0;
 		require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 			const { id, method, params } = JSON.parse(line);
 			let result = {};
 			let error;
 			if (method === 'initialize') {
-				const authMethods = [{ id: 'account', name: 'Sign in' }];
-				if (params.clientCapabilities.auth?.terminal) {
-					authMethods.push({ type: 'terminal', id: 'terminal', name: 'Terminal', args: ['--login'] });
-				}
-				result = { protocolVersion: 1, authMethods };
-			} else if (method === 'authenticate') {
-				assert.equal(params.methodId, 'account');
-				signedIn = true;
+				result = { protocolVersion: 1 };
 			} else if (method === 'session/new') {
-				if (signedIn) {
+				// The first attempt happens before the user signs in.
+				if (attempts++) {
 					result = { sessionId: 'legacy', modes: { currentModeId: 'plan', availableModes: [{ id: 'plan', name: 'Plan' }, { id: 'edit', name: 'Edit' }] },
 						models: { currentModelId: 'small', availableModels: [{ modelId: 'small', name: 'Small' }, { modelId: 'large', name: 'Large' }] } };
 				} else { error = { code: -32000, message: 'Authentication required' }; }
@@ -173,12 +171,9 @@ test('ACP agents can offer legacy session options and protocol sign-in methods',
 			console.log(JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) }));
 		});`;
 	const updates = [];
-	const client = new AcpClient('opencode', process.execPath, ['-e', adapter], os.tmpdir(), {}, update => updates.push(update));
+	const client = new AcpClient('grok', process.execPath, ['-e', adapter], os.tmpdir(), {}, update => updates.push(update));
 	try {
 		await assert.rejects(client.initialize(os.tmpdir(), 'test'), AuthenticationRequired);
-		const methods = await client.authMethods('test');
-		assert.deepEqual(methods.map(method => method.id), ['account', 'terminal']);
-		await client.authenticate('account');
 		assert.equal(await client.initialize(os.tmpdir(), 'test'), 'legacy');
 		for (const option of updates.at(-1).configOptions) {
 			await client.setOption(option.id, option.options[1].value);
@@ -305,25 +300,14 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		assert.equal(isAgent('toString'), false);
 		assert.equal(isAgent('gemini'), false);
 		assert.equal(allowed('grok'), false);
-		assert.deepEqual(Object.keys(agents).filter(supportsKey).sort(), ['antigravity', 'claude', 'cline', 'codex', 'cursor', 'grok']);
-		credentials.set('agent-auth.remote.ssh-remote+test.opencode', JSON.stringify({ mode: 'key', key: 'old-key' }));
-		assert.deepEqual(await store.authChoice('opencode'), { mode: 'cli', hasKey: false });
-		for (const [id, output, expected] of [
-			['cursor', '{"status":"unauthenticated","isAuthenticated":false}', 'Signed out'],
-			['cursor', '{"status":"authenticated","isAuthenticated":true}', 'Signed in'],
-			['cursor', 'Service unavailable', 'Unknown'],
-			['opencode', '[]', 'No provider credentials'],
-			['opencode', '[{"connections":[{"type":"credential","method":"oauth"}]}]', 'Signed in'],
-			['opencode', '[{"connections":[{"type":"env","name":"OPENAI_API_KEY"}]}]', 'Provider configured'],
-			['opencode', '{}', 'Unknown'],
-			['kilo', '└  0 credentials', 'No provider credentials'],
-			['kilo', '●  OpenAI oauth\n└  1 credentials', 'Signed in'],
-			['kilo', '└  0 credentials\n└  1 environment variable', 'Provider configured'],
-			['kilo', 'Unexpected output', 'Unknown'],
-		]) {
-			const cli = { command: process.execPath, args: [], baseArgs: ['-e', 'console.log(process.env.FIXTURE)', '--'], env: { FIXTURE: output, CURSOR_API_KEY: '' } };
-			assert.equal(await store.authStatus(id, cli), expected);
-		}
+		assert.deepEqual(Object.keys(agents).filter(supportsKey).sort(), ['antigravity', 'claude', 'codex', 'grok']);
+		const retiring = path.join(root, 'retiring');
+		const installs = ['cursor-2026.11.19-f005e9d', 'cline-3.0.74', 'pi-0.0.34-1.6.0', 'grok-1.0.93', 'grok-2.0.15', 'grok-api-key', 'grok-install-a1', 'codex-2.7.0', 'claude-0.108.0'];
+		await Promise.all(installs.map(name => fs.mkdir(path.join(retiring, name), { recursive: true })));
+		const forgotten = [];
+		await new AgentStore(retiring, { delete: async key => { forgotten.push(key); } }).removeRetired();
+		assert.deepEqual({ installs: (await fs.readdir(retiring)).sort(), forgotten: forgotten.includes('agent-auth.remote.ssh-remote+test.cursor') && !forgotten.some(key => key.endsWith('.grok')) },
+			{ installs: ['claude-0.108.0', 'codex-2.7.0', 'grok-2.0.15', 'grok-api-key', 'grok-install-a1'], forgotten: true });
 		const executable = `
 			const assert = require('node:assert/strict');
 			const fs = require('node:fs');
@@ -383,7 +367,8 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 			});`;
 
 		// On Windows, exercise the npm-installed .cmd layout. On POSIX, exercise the PATH entry directly.
-		for (const agent of ['codex', 'claude', 'grok', 'qwen-code', 'cline', 'github-copilot-cli']) {
+		// Grok Build ships only a native executable, so Windows cannot stand in a script for it.
+		for (const agent of ['codex', 'claude', ...(windows ? [] : ['grok'])]) {
 			const profile = agents[agent];
 			const binary = profile.binary;
 			const script = '#!/usr/bin/env node\n' +
@@ -513,17 +498,16 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		assert.deepEqual(terminal.shellArgs.slice(-2), ['login', '--device-auth']);
 		assert.equal(terminal.cwd.fsPath, os.homedir());
 
-		await store.signIn('github-copilot-cli');
-		assert.deepEqual(terminal.shellArgs.slice(windows ? 1 : 0), ['login']);
-		assert.equal(terminal.cwd.fsPath, os.homedir());
-		await store.signIn('grok');
-		assert.deepEqual(terminal.shellArgs.slice(windows ? 1 : 0), ['login', '--device-auth']);
-		credentials.set('agent-auth.remote.ssh-remote+test.grok', JSON.stringify({ mode: 'key', key: 'fixture-grok-key' }));
-		const grokLaunch = await store.launch('grok');
-		const { env } = await store.sessionCommand('grok', grokLaunch);
-		assert.equal(env.XAI_API_KEY, 'fixture-grok-key');
-		assert.equal(env.GROK_HOME, path.join(managed, 'grok-api-key'));
-		assert.notEqual((await store.sessionCommand('cline', grokLaunch)).env.XAI_API_KEY, 'fixture-grok-key');
+		if (!windows) {
+			await store.signIn('grok');
+			assert.deepEqual(terminal.shellArgs, ['login', '--device-auth']);
+			credentials.set('agent-auth.remote.ssh-remote+test.grok', JSON.stringify({ mode: 'key', key: 'fixture-grok-key' }));
+			const grokLaunch = await store.launch('grok');
+			const { env } = await store.sessionCommand('grok', grokLaunch);
+			assert.equal(env.XAI_API_KEY, 'fixture-grok-key');
+			assert.equal(env.GROK_HOME, path.join(managed, 'grok-api-key'));
+			assert.notEqual((await store.sessionCommand('codex', grokLaunch)).env.XAI_API_KEY, 'fixture-grok-key');
+		}
 		await testManagedInstall(root, store, agents, mock, installIssue);
 	} finally {
 		hooks.deregister();
@@ -562,23 +546,15 @@ async function testManagedInstall(root, store, agents, mock, installIssue) {
 	mock.env.appRoot = appRoot;
 	const npm = path.join(npmDir, 'bin', 'npm-cli.js');
 	const files = new Map();
-	const { piRuntime } = require(path.join(extension, 'out', 'agentCatalog.js'));
-	const packages = [...Object.values(agents).filter(agent => agent.npm), { binary: 'pi', npm: piRuntime }];
-	for (const agent of packages) {
+	for (const agent of Object.values(agents).filter(agent => agent.npm)) {
 		const pkg = path.join(root, agent.binary);
 		const entry = path.join(pkg, agent.npm.entry);
 		await fs.mkdir(path.dirname(entry), { recursive: true });
 		const name = agent.npm.package;
 		await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: agent.npm.version, bin: { [agent.binary]: agent.npm.entry },
 			scripts: { postinstall: 'node record-runtime.js' } }));
-		const record = "require('node:fs').writeFileSync('install-runtime', process.execPath)";
-		const install = agent.binary === 'grok' ? `
-			const fs = require('node:fs'), path = require('node:path');
-			const bin = path.join(process.env.GROK_HOME, 'bin');
-			fs.mkdirSync(bin, {recursive: true});
-			fs.copyFileSync('bin/grok', path.join(bin, 'grok-${agent.npm.version}${windows ? '.exe' : ''}'));` : '';
-		await fs.writeFile(path.join(pkg, 'record-runtime.js'), record + ';' + install);
-		const probe = agent.binary === 'cline' ? `if (process.env.OTRION_TEST_UPDATE_PROBE) {
+		await fs.writeFile(path.join(pkg, 'record-runtime.js'), "require('node:fs').writeFileSync('install-runtime', process.execPath)");
+		const probe = agent.binary === 'codex-acp' ? `if (process.env.OTRION_TEST_UPDATE_PROBE) {
 			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 				const { id } = JSON.parse(line);
 				console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }));
@@ -621,40 +597,35 @@ async function testManagedInstall(root, store, agents, mock, installIssue) {
 			assert.equal(launch.command, process.execPath);
 			const profile = agents[id];
 			assert.deepEqual(launch.args.slice(1), profile.args ?? []);
-			if (id !== 'grok') {
-				const directory = id + '-' + profile.npm.version + (id === 'pi' ? '-' + piRuntime.version : '');
-				const pkg = path.join(root, 'managed', directory, 'node_modules', profile.npm.package);
-				assert.equal(await fs.readFile(path.join(pkg, 'install-runtime'), 'utf8'), process.execPath);
-			}
+			const pkg = path.join(root, 'managed', id + '-' + profile.npm.version, 'node_modules', profile.npm.package);
+			assert.equal(await fs.readFile(path.join(pkg, 'install-runtime'), 'utf8'), process.execPath);
 			const { env } = await store.sessionCommand(id, launch);
 			const result = await promisify(execFile)(launch.command, launch.args, { env });
 			assert.equal(result.stdout.trim(), process.execPath);
 			await store.install(id); // already installed
 		}
-		if (!installIssue('cline')) {
-			const { AgentStore } = require(path.join(extension, 'out', 'agents.js'));
-			const managed = path.join(root, 'managed');
-			const version = agents.cline.npm.version;
-			const current = path.join(managed, 'cline-' + version);
-			const old = path.join(managed, 'cline-0.0.1');
-			await fs.rename(current, old);
-			const updates = new AgentStore(managed, {}, async () => ({ version }));
-			const before = await updates.launch('cline');
-			assert.deepEqual(await updates.availableUpdate('cline', before.release), { version });
-			await assert.rejects(fs.access(current), { code: 'ENOENT' });
-			await assert.rejects(updates.update('cline', version), /invalid JSON/);
-			assert.equal((await updates.launch('cline')).directory, old);
-			const originalProbe = process.env.OTRION_TEST_UPDATE_PROBE;
-			try {
-				process.env.OTRION_TEST_UPDATE_PROBE = '1';
-				await Promise.all([updates.update('cline', version), updates.update('cline', version)]);
-			} finally {
-				if (originalProbe === undefined) { delete process.env.OTRION_TEST_UPDATE_PROBE; }
-				else { process.env.OTRION_TEST_UPDATE_PROBE = originalProbe; }
-			}
-			assert.equal((await store.launch('cline')).directory, current);
-			await fs.access(before.args[0]);
+		const { AgentStore } = require(path.join(extension, 'out', 'agents.js'));
+		const managed = path.join(root, 'managed');
+		const version = agents.codex.npm.version;
+		const current = path.join(managed, 'codex-' + version);
+		const old = path.join(managed, 'codex-0.0.1');
+		await fs.rename(current, old);
+		const updates = new AgentStore(managed, {}, async () => ({ version }));
+		const before = await updates.launch('codex');
+		assert.deepEqual(await updates.availableUpdate('codex', before.release), { version });
+		await assert.rejects(fs.access(current), { code: 'ENOENT' });
+		await assert.rejects(updates.update('codex', version), /invalid JSON/);
+		assert.equal((await updates.launch('codex')).directory, old);
+		const originalProbe = process.env.OTRION_TEST_UPDATE_PROBE;
+		try {
+			process.env.OTRION_TEST_UPDATE_PROBE = '1';
+			await Promise.all([updates.update('codex', version), updates.update('codex', version)]);
+		} finally {
+			if (originalProbe === undefined) { delete process.env.OTRION_TEST_UPDATE_PROBE; }
+			else { process.env.OTRION_TEST_UPDATE_PROBE = originalProbe; }
 		}
+		assert.equal((await store.launch('codex')).directory, current);
+		await fs.access(before.args[0]);
 	} finally {
 		if (oldRegistry === undefined) { delete process.env.npm_config_registry; } else { process.env.npm_config_registry = oldRegistry; }
 		await new Promise(resolve => registry.close(resolve));

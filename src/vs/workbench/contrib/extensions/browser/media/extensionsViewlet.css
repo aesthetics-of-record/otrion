@@ -52,6 +52,24 @@
 	height: 100%;
 }
 
+.extensions-viewlet > .header > .marketplace-notice {
+	margin-top: var(--vscode-spacing-size80);
+	overflow-wrap: anywhere;
+}
+
+.extensions-viewlet > .header > .marketplace-notice p {
+	margin: 0;
+}
+
+.extensions-viewlet > .header > .marketplace-notice a {
+	color: var(--vscode-textLink-foreground);
+}
+
+.extensions-viewlet > .header > .marketplace-notice a:hover,
+.extensions-viewlet > .header > .marketplace-notice a:active {
+	color: var(--vscode-textLink-activeForeground);
+}
+
 .extensions-viewlet > .header > .notification-container {
 	margin-top: 10px;
 	display: grid;

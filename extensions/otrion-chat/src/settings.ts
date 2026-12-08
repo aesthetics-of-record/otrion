@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { agents, agentLocation, AgentStore, allowed, configuredPath, installIssue, isAgent, setAllowed, supportsKey, type AgentId } from './agents';
 import { agentIds } from './agentCatalog';
-import { versionKey, type AgentVersion } from './agentUpdates';
+import type { AgentVersion } from './agentUpdates';
 
 export function registerSettings(context: vscode.ExtensionContext, store: AgentStore, onSetup: (id: AgentId) => void) {
 	const remote = !!vscode.env.remoteAuthority;
@@ -20,17 +20,15 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 	let revision = 0;
 	let enableChange = Promise.resolve();
 
-	const formatVersion = (release: AgentVersion) => release.runtime ? 'ACP ' + release.version + ' · Pi ' + release.runtime : release.version;
-
 	async function showVersion(current: vscode.WebviewPanel, id: AgentId, installed: AgentVersion, force = false) {
 		let target: string | undefined;
-		let label = formatVersion(installed);
+		let label = installed.version;
 		try {
 			const next = await store.availableUpdate(id, installed, force);
-			if (next) { target = versionKey(next); label += ' → ' + formatVersion(next); }
+			if (next) { target = next.version; label += ' → ' + next.version; }
 		} catch { label += ' · Update check unavailable'; }
 		if (current === panel) {
-			await current.webview.postMessage({ agentUpdate: { id, installed: versionKey(installed), label, target } });
+			await current.webview.postMessage({ agentUpdate: { id, installed: installed.version, label, target } });
 		}
 	}
 
@@ -42,8 +40,8 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				const next = await store.availableUpdate(id, launch.release);
 				if (!next) { return; }
 				const key = 'agentUpdateNotice.' + (vscode.env.remoteAuthority ?? 'local') + '.' + id;
-				if (context.globalState.get(key) === versionKey(next)) { return; }
-				return { id, key, target: versionKey(next) };
+				if (context.globalState.get(key) === next.version) { return; }
+				return { id, key, target: next.version };
 			} catch { return; }
 		}));
 		const updates = available.filter(item => !!item);
@@ -70,8 +68,8 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			const missing = setting && setting !== agents[id].binary ? 'Check the configured executable: ' + setting : installed ? missingRuntime : 'Not installed';
 			const choice = await store.authChoice(id);
 			const auth = choice.mode === 'cli' && launch && allowed(id) ? await store.authStatus(id, launch) : undefined;
-			const authenticated = auth === 'Signed in' || auth === 'Provider configured' || auth === 'CLI credentials configured' || auth === 'CLI API key';
-			return { id, release: launch?.release, version: launch?.release && versionKey(launch.release), versionLabel: launch?.release && formatVersion(launch.release), trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
+			const authenticated = auth === 'Signed in' || auth === 'CLI API key';
+			return { id, release: launch?.release, version: launch?.release?.version, versionLabel: launch?.release?.version, trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
 		}));
 		if (panel === current && currentPage === 'agents' && sequence === revision) {
 			for (const row of rows) {
@@ -129,10 +127,9 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				changingAuth.add(id);
 				void refresh();
 				try {
-					const result = await store.signIn(id);
-					if (result === true) { onSetup(id); }
-					else if (result && !result.exitStatus) { loginTerminals.set(id, result); }
-					else if (result && result.exitStatus?.code === 0) { onSetup(id); }
+					const terminal = await store.signIn(id);
+					if (!terminal.exitStatus) { loginTerminals.set(id, terminal); }
+					else if (terminal.exitStatus.code === 0) { onSetup(id); }
 				} finally { changingAuth.delete(id); }
 			} else if (action === 'guide') {
 				await vscode.env.openExternal(vscode.Uri.parse(agents[id].website));
@@ -155,13 +152,15 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		if (state.focused && panel?.visible) { void refresh(); }
 	}), vscode.workspace.onDidChangeConfiguration(e => {
 		if (e.affectsConfiguration('otrion.chat')) { void refresh(); }
-	}), vscode.commands.registerCommand('otrion.settings.open', async (agent?: unknown) => {
-		focusAgent = isAgent(agent) || agent === 'agents' ? agent : undefined;
+	}), vscode.commands.registerCommand('otrion.settings.open', async (target?: unknown) => {
+		focusAgent = isAgent(target) || target === 'agents' ? target : undefined;
+		const marketplace = target === 'marketplace';
 		if (focusAgent) { currentPage = 'agents'; }
-		else if (!panel) { currentPage = 'general'; }
+		else if (marketplace || !panel) { currentPage = 'general'; }
 		if (panel) {
 			panel.reveal();
 			if (focusAgent) { void panel.webview.postMessage({ focusAgent }); }
+			else if (marketplace) { void panel.webview.postMessage({ focusMarketplace: true }); }
 			void refresh();
 			return;
 		}
@@ -237,7 +236,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 					${keySupported ? `<div class="auth-method" role="group" aria-label="Authentication for ${agent.name}">
 						<button data-action="cli" title="Use the CLI configuration ${agentLocation()}" disabled>CLI account</button><button data-action="key" disabled>API key</button>
 					</div>` : ''}
-					<button class="auth-action" data-action="login" hidden>${id === 'goose' || id === 'pi' ? 'Configure provider' : 'Sign in'}</button>
+					<button class="auth-action" data-action="login" hidden>Sign in</button>
 					${keySupported ? `<button class="auth-action" data-action="replaceKey" hidden>Replace key</button>
 					<button class="auth-action" data-action="removeKey" hidden>Remove key</button>
 					<p class="auth-note" hidden>Provider API billing applies.</p>` : ''}

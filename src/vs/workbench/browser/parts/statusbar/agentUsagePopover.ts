@@ -20,7 +20,6 @@ interface UsageProvider {
 	unmetered?: string;
 	updatedAt?: number;
 	limits: { label: string; percent: number; resetsAt?: number; resetsIn?: string }[];
-	sessions: { id: string; title: string; cost: string }[];
 }
 
 interface UsageSnapshot {
@@ -123,13 +122,6 @@ CommandsRegistry.registerCommand('_otrion.showUsagePopover', accessor => {
 						const credits = append(detail, $('.usage-section'));
 						append(credits, $('strong', {}, localize('otrionAvailableCredits', "Available credits")));
 						append(credits, $('span', {}, provider.credits));
-					}
-					for (const session of provider.sessions) {
-						const button = append(detail, $('button.usage-row.usage-session', { type: 'button' }));
-						button.dataset.usageKey = session.id;
-						append(button, $('strong', {}, session.title));
-						append(button, $('small', {}, localize('otrionSessionCost', "Session cost {0}", session.cost)));
-						button.onclick = () => { views.hideContextView(); void commands.executeCommand('_otrion.openUsageSession', session.id); };
 					}
 				}
 				if (focusKey) { Array.from(root.querySelectorAll<HTMLElement>('[data-usage-key]')).find(el => el.dataset.usageKey === focusKey)?.focus(); }

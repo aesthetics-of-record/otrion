@@ -3,7 +3,7 @@
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import { agents, agentLocation, AgentStore, allowed, isAgent, type AgentId } from './agents';
-import { agentIds } from './agentCatalog';
+import { agentIds, retiredAgents } from './agentCatalog';
 import { SessionHistory } from './history';
 import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
@@ -31,6 +31,35 @@ export function deactivate() {
 	return flushTranscripts?.();
 }
 
+/** Whether `id` names an agent Otrion no longer offers. */
+function isRetired(id: string) {
+	return Object.hasOwn(retiredAgents, id);
+}
+
+/**
+ * Moves this host's settings off agents Otrion no longer offers. Cursor became Grok Build, so
+ * enabling Cursor enables Grok Build. Other agents' settings, keys and installs are removed.
+ */
+async function retireAgentSettings(context: vscode.ExtensionContext, store: AgentStore) {
+	const config = vscode.workspace.getConfiguration('otrion.chat');
+	const enabled = config.inspect<string[]>('enabledAgents')?.globalValue;
+	if (enabled?.some(isRetired)) {
+		const next = new Set(enabled.flatMap(id => isRetired(id) ? retiredAgents[id] ?? [] : [id]));
+		await config.update('enabledAgents', [...next], vscode.ConfigurationTarget.Global);
+	}
+	for (const name of ['agentPaths', 'usageProviders']) {
+		const value = config.inspect<Record<string, string>>(name)?.globalValue;
+		if (value && Object.keys(value).some(isRetired)) {
+			await config.update(name, Object.fromEntries(Object.entries(value).filter(([id]) => !isRetired(id))), vscode.ConfigurationTarget.Global);
+		}
+	}
+	const key = 'retiredAgents.v1';
+	if (!context.globalState.get(key)) {
+		await store.removeRetired();
+		await context.globalState.update(key, true);
+	}
+}
+
 function firstPrompt(messages: readonly ChatMessage[]) {
 	return messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || undefined;
 }
@@ -39,6 +68,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const media = vscode.Uri.joinPath(context.extensionUri, 'media');
 	const scripts = vscode.Uri.joinPath(context.extensionUri, 'out', 'webview');
 	const store = new AgentStore(vscode.Uri.joinPath(context.globalStorageUri, 'agents').fsPath, context.secrets);
+	void retireAgentSettings(context, store).catch(error => console.error('Could not remove retired agents', error));
 	registerThemeGuide(context);
 	registerEditReview(context);
 	const history = new SessionHistory(context, store);
@@ -56,7 +86,17 @@ export function activate(context: vscode.ExtensionContext) {
 	const unloaded = new Map<string, { rows: number; preview?: string }>();
 	const records = new Map<string, SessionRecord>();
 	let legacy = false;
-	for (const { messages, rows, preview, ...record } of saved?.records ?? []) {
+	let retired = false;
+	for (const { messages, rows, preview, ...stored } of saved?.records ?? []) {
+		// Cursor sessions continue in Grok Build. Sessions of other retired agents cannot be reopened.
+		const agent: string = stored.agent;
+		if (isRetired(agent)) { retired = true; }
+		const successor = isRetired(agent) ? retiredAgents[agent] : stored.agent;
+		if (!successor) {
+			transcripts.update(stored.id, []);
+			continue;
+		}
+		const record = { ...stored, agent: successor };
 		if (messages?.length) {
 			transcripts.update(record.id, messages);
 			legacy = true;
@@ -69,6 +109,8 @@ export function activate(context: vscode.ExtensionContext) {
 	let migration: Promise<void> | undefined = legacy ? transcripts.flush().then(written => {
 		if (written) { migration = undefined; save(); }
 	}) : undefined;
+	// Save the moved and removed sessions once activation has set up the session list.
+	if (retired) { void Promise.resolve().then(save); }
 	const tabs = new Map<string, ReturnType<typeof createSession>>();
 	const editors = new Map<string, vscode.WebviewPanel>();
 	const drafts = new Map<string, unknown[]>();
@@ -103,13 +145,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	const { refresh: refreshUsage, resetAccount } = registerUsageStatus(context, store, () => enabledAgents, () => {
 		const focused = [...editors].find(([, editor]) => editor.active)?.[0] ?? active;
-		return [...tabs].flatMap(([id, session]) => {
-			const record = records.get(id)!;
-			return session.connected ? [{ id, agent: record.agent, title: title(record), active: id === focused, cost: session.sessionCost }] : [];
-		});
-	}, id => {
-		open(id);
-		if (!editors.has(id)) { void vscode.commands.executeCommand('otrion.chat.focus'); }
+		return [...tabs].flatMap(([id, session]) => session.connected ? [{ agent: records.get(id)!.agent, active: id === focused }] : []);
 	}, id => tabLogos.get(id));
 
 	let homeRevision = 0;

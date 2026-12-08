@@ -59,3 +59,22 @@ test('host execution preserves long argv, quotes, Unicode, environment and binar
 	const actual = JSON.parse(await result(proc, { append() {} }));
 	assert.deepEqual(actual, [value, "space & quote'", process.cwd(), bytes.toString('hex')]);
 });
+
+test('container listings keep the devcontainer.json project folder of each container', async () => {
+	const { listContainers } = require('../out/container.js');
+	const id = character => character.repeat(64);
+	const lines = [
+		{ ID: id('a'), Names: 'upbeat_lederberg', Image: 'hello-world', State: 'exited', Status: 'Exited (0) 2 weeks ago', Folder: '' },
+		{ ID: id('b'), Names: 'amazing_haibt', Image: 'vsc-otrion', State: 'running', Status: 'Up 1 minute', Folder: '/Users/me/otrion' }
+	];
+	let args;
+	const output = Buffer.from(lines.map(line => JSON.stringify(line)).join('\n'));
+	const stream = bytes => ({ onDidReceiveMessage: listener => { if (bytes) { queueMicrotask(() => listener(bytes)); } return { dispose() {} }; }, onEnd: Promise.resolve() });
+	const host = { docker: async value => { args = value; return { stdin: { write() {}, end() {} }, stdout: stream(output), stderr: stream(), onExit: Promise.resolve({ status: 0 }) }; } };
+	const containers = await listContainers(host, { append() {} }, true);
+	assert.match(args.at(-1), /\.Label "devcontainer\.local_folder"/);
+	assert.deepEqual(containers.map(({ label, folder }) => ({ label, folder })), [
+		{ label: 'amazing_haibt', folder: '/Users/me/otrion' },
+		{ label: 'upbeat_lederberg', folder: undefined }
+	]);
+});

@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 
 import type { AgentArchive } from './agentUpdates';
-import { downloadVerified } from './nativeAgents';
+import { downloadVerified } from './download';
 
 export const antigravityVersion = '1.5.13';
 
@@ -34,7 +34,7 @@ export async function installAntigravity(staging: string, download: typeof fetch
 	const artifact = artifacts[target];
 	if (!artifact) { throw new Error('Antigravity is unavailable for ' + target + '.'); }
 	const [file, sha512] = artifact;
-	const payload = await downloadVerified('Antigravity', staging, update?.url ?? release + file, 'sha512', update?.digest ?? sha512, download, onDownload);
+	const payload = await downloadVerified('Antigravity', staging, update?.url ?? release + file, 'sha512', update?.digest ?? sha512, { download, onDownload });
 	if (process.platform === 'win32') {
 		await rename(payload, path.join(staging, 'agy.exe'));
 	} else {

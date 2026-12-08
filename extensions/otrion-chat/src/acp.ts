@@ -1,7 +1,6 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isAbsolute } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
@@ -35,7 +34,6 @@ export interface SessionUpdate {
 	currentModeId?: string;
 	size?: number;
 	used?: number;
-	cost?: { amount: number; currency: string } | null;
 	sessionUpdate: string;
 	messageId?: string;
 	content?: ContentBlock | ToolContent[];
@@ -50,22 +48,7 @@ export interface AgentSessionInfo {
 	updatedAt?: string;
 }
 
-export interface AgentAuthMethod {
-	id: string;
-	name: string;
-	description?: string;
-	type?: string;
-	args?: string[];
-	env?: Record<string, string>;
-}
-
 export class AuthenticationRequired extends Error {}
-
-class AcpRequestError extends Error {
-	constructor(message: string, readonly code: number, readonly data?: { uri?: string; sessionId?: string }) {
-		super(message);
-	}
-}
 
 export interface QuotaWindow {
 	label?: string;
@@ -94,11 +77,6 @@ interface AcpResult {
 	account?: { type: string; planType?: string } | null;
 	rateLimits?: RateLimits;
 	rateLimitsByLimitId?: Record<string, RateLimits>;
-	providerId?: string | null;
-	modelId?: string | null;
-	entries?: { providerId: string; configured: boolean }[];
-	authMethods?: AgentAuthMethod[];
-	cells?: { kind: string; status: string; detail?: { source?: string; hasToken?: boolean | 'unknown' } }[];
 	_meta?: { steering?: { supported?: boolean }; defaultAuthMethodId?: string | null };
 	outcome?: string;
 	sessions?: AgentSessionInfo[];
@@ -134,7 +112,7 @@ export class AcpClient {
 
 	#onUpdate: (update: SessionUpdate) => void;
 
-	constructor(private readonly id: AgentId, command: string, args: string[], private readonly cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void) {
+	constructor(private readonly id: AgentId, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void) {
 		this.#onUpdate = onUpdate;
 		this.#process = spawn(command, args, {
 			cwd,
@@ -155,11 +133,10 @@ export class AcpClient {
 	supportsImages = false;
 	supportsSteering = false;
 
-	async #initialize(version: string, terminalAuth = false, timeout = 30_000) {
+	async #initialize(version: string, timeout = 30_000) {
 		const result = await this.#request('initialize', {
 			protocolVersion: 1,
 			clientCapabilities: {
-				...(terminalAuth ? { auth: { terminal: true } } : {}),
 				_meta: { terminal_output: true, terminal_output_delta: true },
 				session: { configOptions: { boolean: {} }, notices: {}, compaction: {} },
 			},
@@ -200,47 +177,20 @@ export class AcpClient {
 	}
 
 	async readGrokBilling(version: string): Promise<unknown> {
-		const init = await this.#initialize(version, false, 5000);
+		const init = await this.#initialize(version, 5000);
 		if (init._meta?.defaultAuthMethodId !== 'cached_token') { return undefined; }
 		return this.#request('_x.ai/billing', {}, 8000);
 	}
 
 	async accountStatus(version: string) {
 		try {
-			const result = await this.#initialize(version, false, 5000);
+			const result = await this.#initialize(version, 5000);
 			if (this.id === 'grok') {
 				// Grok lists sessions even while signed out. Only the selected credential is meaningful.
 				const method = result._meta?.defaultAuthMethodId;
 				if (method === 'cached_token') { return 'Signed in'; }
 				if (method === 'xai.api_key') { return 'CLI API key'; }
 				return method === null ? 'Signed out' : 'Unknown';
-			}
-			if (this.id === 'goose') {
-				const defaults = await this.#request('_goose/unstable/defaults/read', {}, 5000);
-				if (!defaults.providerId || !defaults.modelId) { return 'Provider setup required'; }
-				const { entries } = await this.#request('_goose/unstable/providers/list', { providerIds: [defaults.providerId] }, 5000);
-				const provider = entries?.find(entry => entry.providerId === defaults.providerId);
-				if (provider?.configured === true) { return 'Provider configured'; }
-				return provider?.configured === false ? 'Provider setup required' : 'Unknown';
-			}
-			if (this.id === 'qwen-code') {
-				const preflight = await this.#request('qwen/status/workspace/preflight', {}, 5000);
-				const auth = preflight.cells?.find(cell => cell.kind === 'auth');
-				if (auth?.status === 'ok' && auth.detail?.hasToken === true) { return 'CLI credentials configured'; }
-				if (auth?.status === 'warning' && auth.detail?.hasToken === false) { return 'Signed out'; }
-				return 'Check account with /doctor';
-			}
-			if (result.agentCapabilities?.loadSession && (this.id === 'cline' || this.id === 'github-copilot-cli' || this.id === 'kimi-code')) {
-				// These adapters check auth before looking up a session. A fresh ID never opens a real conversation.
-				const sessionId = randomUUID();
-				try {
-					await this.#request('session/load', { sessionId, cwd: this.cwd, mcpServers: [] }, 5000);
-				} catch (error) {
-					if (!(error instanceof AcpRequestError)) { throw error; }
-					const missing = error.code === -32002 && (error.data?.uri === sessionId || error.data?.uri === 'Session ' + sessionId + ' not found');
-					const missingKimi = this.id === 'kimi-code' && error.code === -32602 && error.data?.sessionId === sessionId && error.message.endsWith('Unknown sessionId: ' + sessionId);
-					if (missing || missingKimi) { return 'Signed in'; }
-				}
 			}
 			if (this.id === 'antigravity' && result.agentCapabilities?.sessionCapabilities?.list) {
 				// This read-only request requires authentication. Only inspect the first response.
@@ -251,16 +201,6 @@ export class AcpClient {
 			if (error instanceof AuthenticationRequired) { return 'Signed out'; }
 		}
 		return 'Unknown';
-	}
-
-	async authMethods(version: string) {
-		const result = await this.#initialize(version, true);
-		return (result.authMethods ?? []).filter(method => typeof method?.id === 'string' && typeof method.name === 'string'
-			&& (!method.type || method.type === 'agent' || method.type === 'terminal'));
-	}
-
-	authenticate(methodId: string) {
-		return this.#request('authenticate', { methodId }, 300_000);
 	}
 
 	async listSessions(version: string, onPage: (sessions: AgentSessionInfo[]) => void) {
@@ -454,7 +394,7 @@ export class AcpClient {
 			if (message.error) {
 				const hint = message.error.code === -32000 ? ' Check the authentication settings for ' + agents[this.id].name + ' in Otrion Settings.' : '';
 				const reason = (message.error.message || 'ACP agent request failed.') + hint;
-				pending.reject(hint ? new AuthenticationRequired(reason) : new AcpRequestError(reason, message.error.code, message.error.data));
+				pending.reject(hint ? new AuthenticationRequired(reason) : new Error(reason));
 			} else {
 				pending.resolve(message.result);
 			}
