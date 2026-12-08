@@ -27,6 +27,25 @@ export interface ToolContent {
 /** A user prompt segment; mentioned files keep their identity so the transcript can show them as chips. */
 export type MessagePart = { type: 'text'; text: string } | { type: 'resource_link'; uri: string; name: string; folder?: boolean };
 
+/** The URI fragment of mentioned lines of a file, such as `L15` or `L15-L19`. */
+export function lineFragment(start: number, end: number) {
+	return start === end ? 'L' + start : 'L' + start + '-L' + end;
+}
+
+/** The first and last line a file mention covers, from its `#L15` or `#L15-L19` fragment. */
+export function mentionedLines(uri: string): [number, number] | undefined {
+	const match = /#L(?<start>[1-9]\d*)(?:-L(?<end>[1-9]\d*))?$/.exec(uri);
+	if (!match?.groups) { return undefined; }
+	const start = Number(match.groups.start);
+	const end = Number(match.groups.end ?? start);
+	return end >= start ? [start, end] : undefined;
+}
+
+/** The chip label of a file mention, with the lines it covers, as in `README.md (15-19)`. */
+export function mentionName(file: string, lines?: [number, number]) {
+	return lines ? file + ' (' + (lines[0] === lines[1] ? lines[0] : lines[0] + '-' + lines[1]) + ')' : file;
+}
+
 export interface ChatMessage {
 	role: string;
 	text: string;

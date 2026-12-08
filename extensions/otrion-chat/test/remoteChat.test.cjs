@@ -260,9 +260,10 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 			isTrusted: true,
 			workspaceFolders: [{ uri }],
 			getConfiguration: () => ({ get: (_, fallback) => fallback }),
+			openTextDocument: async () => ({ lineCount: 1, lineAt: () => ({ range: { end: { line: 0, character: 7 } } }), getText: () => 'fixture' }),
 		},
 		Uri: {
-			parse: () => ({ scheme: 'file', fsPath: attached }),
+			parse: () => ({ scheme: 'file', fsPath: attached, with() { return this; } }),
 			file: fsPath => ({ scheme: 'file', fsPath }),
 		},
 		Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
@@ -327,7 +328,7 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 				const { id, method, params } = JSON.parse(line);
 				let result = { stopReason: 'end_turn' };
-				if (method === 'initialize') result = { protocolVersion: 1, _meta: { steering: { supported: true } }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } };
+				if (method === 'initialize') result = { protocolVersion: 1, _meta: { steering: { supported: true } }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } } };
 				if (method === 'session/new') {
 					assert.equal(fs.realpathSync(params.cwd), fs.realpathSync(process.cwd()));
 					result = { sessionId: 'fixture' };
@@ -357,6 +358,11 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 					assert.equal(params.prompt[0].text, 'inject');
 					result = { outcome: 'injected' };
 					finishHeld('end_turn');
+				}
+				if (method === 'session/prompt' && params.prompt[1]?.type === 'resource') {
+					const [file, lines] = params.prompt[1].resource.uri.split('#L');
+					assert.deepEqual({ file: fs.realpathSync(fileURLToPath(file)), lines, text: params.prompt[1].resource.text },
+						{ file: fs.realpathSync('notes #1.md'), lines: '1', text: 'fixture' });
 				}
 				if (method === 'session/prompt' && params.prompt[0]?.type === 'resource_link') {
 					assert.deepEqual(params.prompt[1], { type: 'image', mimeType: 'image/png', data: 'aW1n' });
@@ -443,6 +449,11 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				assert.equal(record.queue[0].label, 'keep');
 				await session.sendQueued(record.queue[0].id);
 				assert.equal(record.messages.at(-1).text, 'keep');
+				// Selected lines show as a chip and reach the agent as the text they cover.
+				await session.send([{ type: 'text', text: 'Explain ' }, { type: 'resource_link', uri: resource + '#L1' }]);
+				assert.deepEqual(record.messages.at(-1), { role: 'You', text: 'Explain @notes #1.md (1)', parts: [
+					{ type: 'text', text: 'Explain ' }, { type: 'resource_link', uri: pathToFileURL(attached).href + '#L1', name: 'notes #1.md (1)', folder: false }
+				] });
 				// After the first full copy, the webview only receives changed rows.
 				assert.deepEqual({ rows: replayTranscript(states), diffs: states.some(state => state.transcript?.full === false) }, { rows: record.messages, diffs: true });
 			} finally {

@@ -392,7 +392,15 @@ document.addEventListener('pointerdown', event => {
 	if (input.contains(event.target) && element('model-panel').hidden && element('mode-panel').hidden) { return; }
 	showPanel();
 }, true);
+const mac = navigator.userAgent.includes('Mac');
 document.addEventListener('keydown', event => {
+	// Cmd+L or Ctrl+L shows the chat from an editor and hides it again from here.
+	// The physical key works with any input source, such as Korean.
+	if (event.code === 'KeyL' && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && !event.shiftKey) {
+		event.preventDefault();
+		post({ type: 'toggleChat' });
+		return;
+	}
 	if (event.key === 'Escape') {
 		if (!choicePanel.hidden) { choiceTrigger?.focus(); closeChoices(); return; }
 		if (!sessionMenu.hidden) { showPanel(); if (tabId) { input.focus(); } else { element('home-new').focus(); } return; }
@@ -501,6 +509,8 @@ let suggestionIndex = 0;
 let searchTimer: number | undefined;
 let suggestionRange: Range | undefined;
 let lastCaret: Range | undefined;
+/** A session that opens for selections added from an editor, so its composer takes focus. */
+let focusTab: string | undefined;
 let insertionId = 0;
 const insertions = new Map<number, { tab: string; range: Range | undefined; before: DraftPart[]; after: DraftPart[] }>();
 document.addEventListener('selectionchange', () => {
@@ -752,6 +762,28 @@ window.addEventListener('message', ({ data }) => {
 			drafts[target.tab] = [...images, ...target.before, ...data.parts, ...target.after];
 			api.setState({ drafts });
 		}
+	} else if (data.type === 'focusComposer') {
+		const parts: InlineResource[] = data.parts;
+		if (data.tabId && data.tabId !== tabId) {
+			// The session opens next. Its draft holds the selections until then.
+			if (parts.length) {
+				const draft = drafts[data.tabId] ?? [];
+				drafts[data.tabId] = [...typeof draft === 'string' ? [{ type: 'text', text: draft } as const].filter(part => part.text) : draft, ...parts];
+				api.setState({ drafts });
+			}
+			focusTab = data.tabId;
+			return;
+		}
+		showPanel();
+		if (!tabId) {
+			element('home-new').focus();
+		} else if (parts.length) {
+			insertChips(input, parts, lastCaret);
+			hideSuggestions();
+			saveDraft();
+		} else {
+			placeRange(input, lastCaret);
+		}
 	} else if (data.type === 'forgetDraft') {
 		delete drafts[data.tabId];
 		api.setState({ drafts });
@@ -875,6 +907,11 @@ window.addEventListener('message', ({ data }) => {
 		renderSetup(data.status, data.location, data.activity);
 		updateComposer();
 		if (follow) { thread.scrollTop = thread.scrollHeight; }
+		if (focusTab === tabId) {
+			focusTab = undefined;
+			placeRange(input);
+			saveDraft();
+		}
 	} else if (data.type === 'metadata') {
 		if (data.tabId !== tabId) { return; }
 		if (data.cwd) { setTranscriptRoot(data.cwd); }
