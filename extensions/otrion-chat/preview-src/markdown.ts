@@ -15,6 +15,21 @@ const md = new MarkdownIt({
 	},
 });
 
+// File names such as `DESIGN.md` or `main.rs` end in country code domains, so linkify-it's fuzzy
+// matching turned them into web links. Like GitHub, autolink only URLs with a scheme or `www.`.
+let wwwLinkTail: RegExp | undefined;
+md.linkify.set({ fuzzyLink: false }).add('www.', {
+	validate: (text, pos, self) => {
+		// linkify-it keeps its pattern sources as strings in `re`, which its typings declare as RegExp.
+		const sources = self.re as unknown as Record<string, string>;
+		wwwLinkTail ??= new RegExp('^' + sources.src_host_port_strict + sources.src_path, 'i');
+		return wwwLinkTail.exec(text.slice(pos))?.[0].length ?? 0;
+	},
+	normalize: match => {
+		match.url = 'http://' + match.url;
+	},
+});
+
 md.validateLink = href => !href.startsWith('//')
 	&& (!/^[a-z][a-z0-9+.-]*:/i.test(href)
 		|| /^(?:https?:\/\/|file:\/\/\/|vscode-remote:\/\/|mailto:|[a-z]:[\\/])/i.test(href)

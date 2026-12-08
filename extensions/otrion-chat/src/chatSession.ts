@@ -103,7 +103,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	let connectionIssue: 'setup' | 'connection' | undefined;
 
 	let options: SessionOption[] = [];
-	let cost: { amount: number; currency: string } | undefined;
 	let configuring = false;
 	/** Option changes and reconnects run one at a time, in the order they were requested. */
 	let configuration = Promise.resolve();
@@ -188,7 +187,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		client = undefined;
 		options = [];
 		commands = [];
-		cost = undefined;
 	}
 
 	function onUpdate(name: string, update: SessionUpdate) {
@@ -199,12 +197,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			options = readSessionOptions(update.configOptions);
 			publishMetadata();
 		} else if (update.sessionUpdate === 'usage_update') {
-			const reported = update.cost;
-			if (reported && Number.isFinite(reported.amount) && reported.amount >= 0 && /^[A-Z]{3}$/.test(reported.currency)
-				&& (cost?.amount !== reported.amount || cost.currency !== reported.currency)) {
-				cost = reported;
-				publishMetadata();
-			}
+			// Context window and cost reports are not shown.
 		} else {
 			const backgroundTool = update.sessionUpdate === 'tool_call_update' && update.toolCallId
 				&& messages.some(row => row.toolCallId === update.toolCallId);
@@ -627,5 +620,5 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
-		get sessionCost() { return cost; }, retrySetup, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
+		retrySetup, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

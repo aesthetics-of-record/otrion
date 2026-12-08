@@ -16,17 +16,22 @@ export interface ContainerTarget {
 	description: string;
 	state: string;
 	status: string;
+	/** Host folder of the devcontainer.json project that created the container. */
+	folder?: string;
 }
 
+// The Dev Container CLI labels the containers it creates with their project folder.
+const listingFormat = '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"State":{{json .State}},"Status":{{json .Status}},"Folder":{{json (.Label "devcontainer.local_folder")}}}';
+
 export async function listContainers(host: DockerHost, log: HostLog, includeStopped: boolean): Promise<ContainerTarget[]> {
-	const output = await result(await host.docker(['ps', ...(includeStopped ? ['--all'] : []), '--no-trunc', '--format', '{{json .}}']), log);
+	const output = await result(await host.docker(['ps', ...(includeStopped ? ['--all'] : []), '--no-trunc', '--format', listingFormat]), log);
 	if (!output) { return []; }
 	return output.split(/\r?\n/).map(line => {
-		const { ID, Names, Image, State, Status } = JSON.parse(line);
-		if (typeof ID !== 'string' || !/^[0-9a-f]{12,64}$/.test(ID) || typeof Names !== 'string' || typeof Image !== 'string' || typeof State !== 'string' || typeof Status !== 'string') {
+		const { ID, Names, Image, State, Status, Folder } = JSON.parse(line);
+		if (typeof ID !== 'string' || !/^[0-9a-f]{12,64}$/.test(ID) || typeof Names !== 'string' || typeof Image !== 'string' || typeof State !== 'string' || typeof Status !== 'string' || typeof Folder !== 'string') {
 			throw new Error('Docker returned an invalid container listing.');
 		}
-		return { id: ID, label: Names, description: Image, state: State, status: Status };
+		return { id: ID, label: Names, description: Image, state: State, status: Status, folder: Folder || undefined };
 	}).sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running') || a.label.localeCompare(b.label));
 }
 

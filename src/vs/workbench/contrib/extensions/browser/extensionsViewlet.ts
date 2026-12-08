@@ -14,7 +14,7 @@ import { Event } from '../../../../base/common/event.js';
 import { Action } from '../../../../base/common/actions.js';
 import { append, $, Dimension, hide, show, DragAndDropObserver, trackFocus, addDisposableListener, EventType, clearNode } from '../../../../base/browser/dom.js';
 import { renderMarkdown, renderAsPlaintext } from '../../../../base/browser/markdownRenderer.js';
-import { isMarkdownString } from '../../../../base/common/htmlContent.js';
+import { createCommandUri, isMarkdownString, MarkdownString } from '../../../../base/common/htmlContent.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
@@ -71,6 +71,8 @@ import { StandardKeyboardEvent } from '../../../../base/browser/keyboardEvent.js
 import { KeyCode } from '../../../../base/common/keyCodes.js';
 import { IExtensionGalleryManifest, IExtensionGalleryManifestService, ExtensionGalleryManifestStatus } from '../../../../platform/extensionManagement/common/extensionGalleryManifest.js';
 import { URI } from '../../../../base/common/uri.js';
+import { isWeb } from '../../../../base/common/platform.js';
+import { IProductService } from '../../../../platform/product/common/productService.js';
 import { CustomizationMarketplaceConfiguration } from '../../../../platform/customizationMarketplace/common/customizationMarketplaceSources.js';
 import { IChatEntitlementService } from '../../../services/chat/common/chatEntitlementService.js';
 import { McpCommandIds } from '../../mcp/common/mcpCommandIds.js';
@@ -555,6 +557,7 @@ export class ExtensionsViewPaneContainer extends ViewPaneContainer<IExtensionsVi
 	private header: HTMLElement | undefined;
 	private searchBox: SuggestEnabledInput | undefined;
 	private notificationContainer: HTMLElement | undefined;
+	private marketplaceNotice: HTMLElement | undefined;
 	private readonly searchViewletState: IExtensionsViewletState;
 	private extensionGalleryManifest: IExtensionGalleryManifest | null = null;
 	private mcpSearchNotificationDismissed = false;
@@ -583,6 +586,7 @@ export class ExtensionsViewPaneContainer extends ViewPaneContainer<IExtensionsVi
 		@ILogService logService: ILogService,
 		@IOpenerService private readonly openerService: IOpenerService,
 		@IChatEntitlementService private readonly chatEntitlementService: IChatEntitlementService,
+		@IProductService private readonly productService: IProductService,
 	) {
 		super(VIEWLET_ID, { mergeViewWithContainerWhenSingleView: true }, instantiationService, configurationService, layoutService, contextMenuService, telemetryService, extensionService, themeService, storageService, contextService, viewDescriptorService, logService);
 
@@ -659,6 +663,8 @@ export class ExtensionsViewPaneContainer extends ViewPaneContainer<IExtensionsVi
 			},
 			provideResults: (query: string) => Query.suggestions(query, this.extensionGalleryManifest)
 		}, placeholder, 'extensions:searchinput', { placeholderText: placeholder, value: searchValue }));
+
+		this.renderMarketplaceNotice(this.header);
 
 		this.notificationContainer = append(this.header, $('.notification-container.hidden', { 'tabindex': '0' }));
 		this.renderNotificaiton();
@@ -755,7 +761,9 @@ export class ExtensionsViewPaneContainer extends ViewPaneContainer<IExtensionsVi
 		}
 		this.searchBox?.layout(new Dimension(dimension.width - 34 - /*padding*/8 - (24 * 2), 20));
 		const searchBoxHeight = 20 + 21 /*margin*/;
-		const headerHeight = this.header && !!this.notificationContainer?.childNodes.length ? this.notificationContainer.clientHeight + searchBoxHeight + 10 /*margin*/ : searchBoxHeight;
+		const noticeHeight = this.marketplaceNotice ? this.marketplaceNotice.offsetHeight + 8 /*margin*/ : 0;
+		const notificationHeight = this.notificationContainer?.childNodes.length ? this.notificationContainer.clientHeight + 10 /*margin*/ : 0;
+		const headerHeight = searchBoxHeight + noticeHeight + notificationHeight;
 		this.header!.style.height = `${headerHeight}px`;
 		super.layout(new Dimension(dimension.width, dimension.height - headerHeight));
 	}
@@ -776,6 +784,29 @@ export class ExtensionsViewPaneContainer extends ViewPaneContainer<IExtensionsVi
 		if (this.configurationService.getValue(AutoCheckUpdatesConfigurationKey)) {
 			this.extensionsWorkbenchService.checkForUpdates();
 		}
+	}
+
+	/**
+	 * Names the default Open VSX marketplace and links to the Otrion setting that changes it.
+	 * The setting only applies to the desktop gallery.
+	 */
+	private renderMarketplaceNotice(container: HTMLElement): void {
+		const serviceUrl = this.productService.extensionsGallery?.serviceUrl;
+		if (isWeb || !serviceUrl || URI.parse(serviceUrl).authority !== 'open-vsx.org') {
+			return;
+		}
+		const settingsCommand = 'otrion.settings.open';
+		const message = new MarkdownString(localize(
+			'otrionMarketplaceNotice',
+			"By default, {0} uses [Open VSX]({1}) as a marketplace. This can be changed in [{0} Settings]({2}).",
+			this.productService.nameShort,
+			'https://open-vsx.org',
+			createCommandUri(settingsCommand, 'marketplace').toString()
+		), { isTrusted: { enabledCommands: [settingsCommand] } });
+		this.marketplaceNotice = append(container, $('.marketplace-notice'));
+		this._register(renderMarkdown(message, {
+			actionHandler: link => { this.openerService.open(link, { allowCommands: [settingsCommand] }); },
+		}, this.marketplaceNotice));
 	}
 
 	private readonly notificationDisposables = this._register(new MutableDisposable<DisposableStore>());

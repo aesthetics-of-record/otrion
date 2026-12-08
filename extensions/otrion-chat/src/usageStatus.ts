@@ -6,11 +6,8 @@ import { agents, type AgentId } from './agentCatalog';
 import type { AgentStore } from './agents';
 
 interface SessionUsage {
-	id: string;
 	agent: AgentId;
-	title: string;
 	active: boolean;
-	cost?: { amount: number; currency: string };
 }
 
 // Reserve an empty or full meter for an actual zero or exhausted limit.
@@ -38,7 +35,7 @@ function timeUntilReset(timestamp?: number | null) {
 	return vscode.l10n.t("{0}m", minutes);
 }
 
-export function registerUsageStatus(context: vscode.ExtensionContext, store: AgentStore, enabled: () => ReadonlySet<AgentId>, connected: () => SessionUsage[], open: (id: string) => void, logo: (id: AgentId) => string | undefined) {
+export function registerUsageStatus(context: vscode.ExtensionContext, store: AgentStore, enabled: () => ReadonlySet<AgentId>, connected: () => SessionUsage[], logo: (id: AgentId) => string | undefined) {
 	const status = vscode.window.createStatusBarItem('otrion.agentUsage', vscode.StatusBarAlignment.Left, 0);
 	const name = vscode.l10n.t("Agent Usage");
 	status.name = name;
@@ -50,29 +47,25 @@ export function registerUsageStatus(context: vscode.ExtensionContext, store: Age
 	function rows() {
 		const sessions = connected().filter(s => enabled().has(s.agent)).sort((a, b) => Number(b.active) - Number(a.active));
 		const now = Date.now() / 1000;
-		const sources: (Omit<SessionUsage, 'id'> & { id?: string })[] = [...sessions];
-		for (const [agent, state] of accounts) {
-			if (state.quota && !sessions.some(s => s.agent === agent)) { sources.push({ agent, active: false, title: vscode.l10n.t("Account") }); }
-		}
-		return sources.flatMap(session => {
-			const account = accounts.get(session.agent)?.quota;
+		// Agents with an open session come first, led by the focused one.
+		const order = new Set([...sessions.map(s => s.agent), ...accounts.keys()]);
+		return [...order].flatMap(agent => {
+			const account = accounts.get(agent)?.quota;
 			const windows = account?.windows ?? [];
 			const current = windows.filter(w => !w.resetsAt || w.resetsAt > now);
 			const previous = windows.length > 0 && !current.length;
 			const quota = previous ? windows : current;
-			const cost = session.cost ? session.cost.currency + ' ' + session.cost.amount.toLocaleString(undefined, { maximumFractionDigits: 4 }) : '';
 			const percent = quota.length && !(previous && (account?.credits !== undefined || account?.balance || account?.unlimited || account?.unmetered?.length)) ? remainingPercent(quota[0].usedPercent) : undefined;
 			const balance = account?.credits;
 			const credits = account?.unlimited ? vscode.l10n.t("Unlimited credits")
 				: account?.balance ? account.balance.amount.toLocaleString(undefined, { style: 'currency', currency: account.balance.currency })
 				: balance !== undefined ? vscode.l10n.t("{0} credits", Number.isFinite(Number(balance)) ? Number(balance).toLocaleString() : balance) : '';
 			const unmetered = account?.unmetered?.length ? vscode.l10n.t("Unlimited · {0}", account.unmetered.join(', ')) : '';
-			const sessionCost = cost ? vscode.l10n.t("Session cost {0}", cost) : '';
-			const summary = percent === undefined ? credits || unmetered || sessionCost : previous ? vscode.l10n.t("Previous period · {0}% left", percent) : vscode.l10n.t("{0} {1}% left", quotaPeriod(quota[0]), percent);
+			const summary = percent === undefined ? credits || unmetered : previous ? vscode.l10n.t("Previous period · {0}% left", percent) : vscode.l10n.t("{0} {1}% left", quotaPeriod(quota[0]), percent);
 			if (!summary) { return []; }
 			const statusLabel = percent !== undefined && previous ? summary : percent !== undefined ? vscode.l10n.t("{0}% left", percent) : unmetered && !credits ? vscode.l10n.t("Unlimited") : summary;
-			return [{ id: session.id, agent: session.agent, label: agents[session.agent].name, description: session.title, summary, statusLabel,
-				percent, credits, cost, unmetered, previous: previous && percent !== undefined,
+			return [{ agent, label: agents[agent].name, summary, statusLabel,
+				percent, credits, unmetered, previous: previous && percent !== undefined,
 				limits: quota.map(w => ({ label: quotaPeriod(w), percent: remainingPercent(w.usedPercent), resetsAt: w.resetsAt, resetsIn: previous ? undefined : timeUntilReset(w.resetsAt) })) }];
 		});
 	}
@@ -120,16 +113,15 @@ export function registerUsageStatus(context: vscode.ExtensionContext, store: Age
 		const items = rows();
 		if (!items.length) {
 			status.text = name;
-			status.tooltip = checking() ? vscode.l10n.t("Checking account usage…") : vscode.l10n.t("No account limits, credits, or session costs reported yet.");
+			status.tooltip = checking() ? vscode.l10n.t("Checking account usage…") : vscode.l10n.t("No account limits or credits reported yet.");
 			status.accessibilityInformation = { label: status.name + '. ' + status.tooltip };
 			status.show();
 			return;
 		}
 		const first = items.find(item => !item.previous && (item.percent !== undefined || item.credits || item.unmetered)) ?? items[0];
-		const count = new Set(items.map(item => item.agent)).size;
-		status.text = first.label + ' ' + first.statusLabel + (count > 1 ? '  +' + (count - 1) : '');
+		status.text = first.label + ' ' + first.statusLabel + (items.length > 1 ? '  +' + (items.length - 1) : '');
 		status.tooltip = vscode.l10n.t("{0} · {1}. Click for details.", first.label, first.summary);
-		status.accessibilityInformation = { label: vscode.l10n.t("Agent usage. {0}, {1}. Show session details.", first.label, first.summary) };
+		status.accessibilityInformation = { label: vscode.l10n.t("Agent usage. {0}, {1}. Show usage details.", first.label, first.summary) };
 		status.show();
 	}
 
@@ -140,18 +132,11 @@ export function registerUsageStatus(context: vscode.ExtensionContext, store: Age
 			await Promise.all([...accounts.values()].map(state => state.reading));
 		}
 		const items = vscode.workspace.isTrusted ? rows() : [];
-		const providers = [...new Set(items.map(item => item.agent))].map(id => {
-			const sessions = items.filter(item => item.agent === id);
-			const first = sessions[0];
-			return { id, name: first.label, logo: logo(id), summary: first.summary, percent: first.percent, previous: first.previous,
-				plan: accounts.get(id)?.quota?.plan, updatedAt: accounts.get(id)?.updatedAt, unmetered: first.unmetered,
-				limits: first.limits, credits: first.credits,
-				sessions: sessions.flatMap(s => s.id && s.cost ? [{ id: s.id, title: s.description, cost: s.cost }] : []) };
-		});
+		const providers = items.map(item => ({ id: item.agent, name: item.label, logo: logo(item.agent), summary: item.summary, percent: item.percent,
+			previous: item.previous, plan: accounts.get(item.agent)?.quota?.plan, updatedAt: accounts.get(item.agent)?.updatedAt, unmetered: item.unmetered,
+			limits: item.limits, credits: item.credits }));
 		const unreported = [...accounts].filter(([id, state]) => !state.request && !items.some(item => item.agent === id && (item.percent !== undefined || item.credits || item.unmetered)));
 		return { providers, unreported: unreported.map(([id]) => agents[id].name), empty: checking() ? vscode.l10n.t("Checking account usage…") : vscode.l10n.t("No usage reported yet.") };
-	}), vscode.commands.registerCommand('_otrion.openUsageSession', (id: string) => {
-		if (connected().some(item => item.id === id && enabled().has(item.agent))) { open(id); }
 	}), { dispose() { clearInterval(timer); for (const id of accounts.keys()) { clearQuota(id); } } });
 	refresh();
 	return { refresh: () => refresh(), resetAccount(id?: AgentId) {

@@ -73,6 +73,7 @@
 				host.postMessage({ action: 'focusedAgent', id: data.focusAgent });
 			}
 		}
+		if (data.focusMarketplace) { showPage('page-general'); }
 		if (data.gallery) {
 			service.value = data.gallery.serviceUrl;
 			item.value = data.gallery.itemUrl;
@@ -129,7 +130,7 @@
 			section.querySelector<HTMLElement>('.auth-options')!.hidden = !enabled && !byok;
 			const note = section.querySelector<HTMLElement>('.auth-note');
 			if (note) { note.hidden = !byok; }
-			auth.textContent = byok ? (row.hasKey ? 'API key saved' : 'API key required') : row.authenticated || row.auth === 'Check account with /doctor' ? row.auth
+			auth.textContent = byok ? (row.hasKey ? 'API key saved' : 'API key required') : row.authenticated ? row.auth
 				: row.signingIn ? 'Signing in…' : row.auth === 'Unknown' ? 'Login status unavailable' : row.auth ?? '';
 			auth.classList.toggle('signed-in', byok ? row.hasKey : row.authenticated);
 			primary.hidden = enabled;

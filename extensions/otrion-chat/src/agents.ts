@@ -6,15 +6,15 @@ import { access, open, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs
 import * as path from 'node:path';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { promisify, stripVTControlCharacters } from 'node:util';
+import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 
-import { parseAccountQuota, readLinkedQuota, readProductQuota } from './accountQuota';
+import { parseAccountQuota, readClaudeQuota, readLinkedQuota } from './accountQuota';
 import { AcpClient } from './acp';
 import { configureAntigravityKeyProfile, installAntigravity } from './antigravity';
-import { nativeEntry, installNative } from './nativeAgents';
-import { agents, agentIds, piRuntime, type AgentId } from './agentCatalog';
-import { bundledVersion, compareVersions, isNewer, latestRelease, parseInstalledVersion, versionKey, type AgentRelease, type AgentVersion } from './agentUpdates';
+import { installGrok } from './grok';
+import { agents, agentIds, retiredAgents, type AgentId } from './agentCatalog';
+import { bundledVersion, compareVersions, isNewer, latestRelease, parseInstalledVersion, type AgentRelease, type AgentVersion } from './agentUpdates';
 export { agents, isAgent, type AgentId } from './agentCatalog';
 
 export function agentLocation() {
@@ -27,9 +27,9 @@ function originalAgent(id: AgentId) { return id === 'codex' || id === 'claude'; 
 export function supportsKey(id: AgentId) { return originalAgent(id) || !!agents[id].keyEnv; }
 
 export function installIssue(id: AgentId) {
-	if (id === 'cursor' && process.platform === 'linux') {
+	if (id === 'grok' && process.platform === 'linux') {
 		const report = process.report.getReport() as { header: { glibcVersionRuntime?: string } };
-		if (!report.header.glibcVersionRuntime) { return 'Cursor CLI requires a glibc-based Linux host.'; }
+		if (!report.header.glibcVersionRuntime) { return 'Grok Build requires a glibc-based Linux host.'; }
 	}
 	const platforms = agents[id].platforms;
 	const host = process.platform + '-' + process.arch;
@@ -138,26 +138,16 @@ async function localNpmCommand(node: string): Promise<Command | undefined> {
 	return undefined;
 }
 
-function providerAccountStatus(id: 'opencode' | 'kilo', stdout: string, stderr: string) {
-	if (id === 'opencode') {
-		const entries: unknown = JSON.parse(stdout);
-		if (!Array.isArray(entries) || !entries.every(entry => Array.isArray(entry?.connections))) { return 'Unknown'; }
-		const connections = entries.flatMap(entry => entry.connections as { type: string; method?: string }[]);
-		if (connections.some(connection => connection.type === 'credential' && connection.method === 'oauth')) { return 'Signed in'; }
-		return connections.length ? 'Provider configured' : 'No provider credentials';
-	}
-	const lines = stripVTControlCharacters(stdout + '\n' + stderr);
-	const count = lines.match(/^\s*└\s+(\d+) credentials?\s*$/m);
-	if (!count) { return 'Unknown'; }
-	if (Number(count[1]) > 0 && /^●\s+.+\s+oauth\s*$/m.test(lines)) { return 'Signed in'; }
-	const environment = lines.match(/^\s*└\s+(\d+) environment variables?\s*$/m);
-	return Number(count[1]) > 0 || Number(environment?.[1]) > 0 ? 'Provider configured' : 'No provider credentials';
+/** A managed install directory of an agent Otrion no longer offers, or of Grok Build before 2.0. */
+function retiredInstall(name: string) {
+	if (Object.keys(retiredAgents).some(id => name.startsWith(id + '-'))) { return true; }
+	return /^grok-\d/.test(name) && !parseInstalledVersion('grok', name.slice('grok-'.length));
 }
 
 export class AgentStore {
 	constructor(private readonly root: string, private readonly secrets: vscode.SecretStorage, private readonly lookupRelease = latestRelease) {}
 
-	private authKey(id: AgentId) {
+	private authKey(id: string) {
 		// SecretStorage belongs to the client even when the adapter runs on a remote host.
 		const authority = vscode.env.remoteAuthority;
 		return authority ? 'agent-auth.remote.' + authority + '.' + id : 'agent-auth.' + id;
@@ -205,6 +195,19 @@ export class AgentStore {
 		await this.secrets.store(this.authKey(id), JSON.stringify(auth));
 	}
 
+	/**
+	 * Forgets the saved keys and deletes the managed installs of agents Otrion no longer offers.
+	 * A Cursor API key does not work with Grok Build, so it is not carried over.
+	 */
+	async removeRetired() {
+		await Promise.all(Object.keys(retiredAgents).map(id => this.secrets.delete(this.authKey(id))));
+		let dirs;
+		try { dirs = await readdir(this.root, { withFileTypes: true }); }
+		catch (error) { if (error.code === 'ENOENT') { return; } throw error; }
+		await Promise.all(dirs.filter(dir => dir.isDirectory() && retiredInstall(dir.name))
+			.map(dir => rm(path.join(this.root, dir.name), { recursive: true, force: true, maxRetries: 5 })));
+	}
+
 	async sessionCommand(id: AgentId, launch: Command & { env?: NodeJS.ProcessEnv }) {
 		const { mode, key } = await this.credentials(id);
 		const env = { ...process.env, ...launch.env };
@@ -221,10 +224,6 @@ export class AgentStore {
 				delete env.AGY_ADC_AUTH;
 			} else if (id === 'grok') {
 				env.GROK_HOME = path.join(this.root, 'grok-api-key');
-			} else if (id === 'cursor') {
-				delete env.CURSOR_AUTH_TOKEN;
-			} else if (id === 'cline') {
-				env.CLINE_PROVIDER = 'cline';
 			}
 			return command;
 		}
@@ -251,10 +250,8 @@ export class AgentStore {
 
 	private installation(id: AgentId, release: AgentVersion) {
 		const npm = agents[id].npm;
-		const directory = path.join(this.root, id + '-' + versionKey(release));
-		const binary = agents[id].binary + (process.platform === 'win32' ? '.exe' : '');
-		const entry = id === 'goose' || id === 'cursor' ? nativeEntry(id)
-			: id === 'grok' || !npm ? binary : path.join('node_modules', npm.package, npm.entry);
+		const directory = path.join(this.root, id + '-' + release.version);
+		const entry = npm ? path.join('node_modules', npm.package, npm.entry) : agents[id].binary + (process.platform === 'win32' ? '.exe' : '');
 		return { directory, entry, release };
 	}
 
@@ -268,11 +265,9 @@ export class AgentStore {
 			const release = parseInstalledVersion(id, dir.name.slice(prefix.length));
 			if (!release) { return undefined; }
 			const install = this.installation(id, release);
-			if (!await fileExists(path.join(install.directory, install.entry))) { return undefined; }
-			const time = id === 'cursor' ? (await stat(install.directory)).mtimeMs : 0;
-			return { ...install, time };
+			return await fileExists(path.join(install.directory, install.entry)) ? install : undefined;
 		}));
-		return candidates.filter(item => !!item).sort((a, b) => compareVersions(b.release, a.release) || b.time - a.time)[0];
+		return candidates.filter(item => !!item).sort((a, b) => compareVersions(b.release, a.release))[0];
 	}
 
 	async isInstalled(id: AgentId) { return !!await this.installed(id); }
@@ -289,12 +284,7 @@ export class AgentStore {
 			void result.catch(() => { entry.until = Date.now() + 60_000; });
 		}
 		const next = await cached.result;
-		if (!isNewer(id, next, current)) { return undefined; }
-		if (id === 'cursor' && compareVersions(next, current) === 0) {
-			const prior = this.installation(id, next);
-			if (await fileExists(path.join(prior.directory, prior.entry))) { return undefined; }
-		}
-		return next;
+		return isNewer(next, current) ? next : undefined;
 	}
 
 	async launch(id: AgentId) {
@@ -308,23 +298,15 @@ export class AgentStore {
 			base = await this.managedCommand(id, install.directory, install.entry, remote, env);
 		} else {
 			base = await resolveCommand(setting, agent.npm?.package, agent.npm?.entry);
-			if (!base && id === 'cursor' && process.platform === 'win32') {
-				const script = setting === agent.binary
-					? path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'cursor-agent', 'cursor-agent.ps1')
-					: path.isAbsolute(setting) && /cursor-agent\.(cmd|ps1)$/i.test(setting) ? setting.replace(/\.cmd$/i, '.ps1') : undefined;
-				if (script && await fileExists(script)) {
-					const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-					base = { command: powershell, args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] };
-				}
-			}
-			if (!base && (id === 'cursor' || id === 'goose') && setting === agent.binary && process.platform !== 'win32') {
-				base = await resolveCommand(path.join(homedir(), '.local', 'bin', agent.binary));
-			}
+			// The official installers keep these CLIs outside the default GUI PATH.
 			if (!base && id === 'antigravity' && setting === agent.binary) {
 				const installedPath = process.platform === 'win32'
 					? path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe')
 					: path.join(homedir(), '.local', 'bin', 'agy');
 				base = await resolveCommand(installedPath);
+			}
+			if (!base && id === 'grok' && setting === agent.binary) {
+				base = await resolveCommand(path.join(homedir(), '.grok', 'bin', process.platform === 'win32' ? 'grok.exe' : 'grok'));
 			}
 		}
 		if (!base) { return undefined; }
@@ -333,29 +315,11 @@ export class AgentStore {
 	}
 
 	private async managedCommand(id: AgentId, directory: string, relativeEntry: string, remote: boolean, env: NodeJS.ProcessEnv) {
-		let base: Command | undefined;
-		const entry = path.join(directory, relativeEntry);
-		if (id === 'cursor' && process.platform === 'win32') {
-			base = { command: entry, args: [path.join(path.dirname(entry), 'index.js')] };
-			env.CURSOR_INVOKED_AS = 'cursor-agent.cmd';
-		} else {
-			base = await packageCommand(entry, remote);
-		}
-		if (id === 'cursor' && base) { base.args.push('--disable-auto-update'); }
+		const base = await packageCommand(path.join(directory, relativeEntry), remote);
+		// Otrion updates the agents it installs. Their own updaters would replace the pinned release mid-session.
+		if (id === 'grok' && base) { base.args.push('--no-auto-update'); }
 		if (id === 'antigravity') { env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'; }
-		if (id === 'pi') {
-			const shim = process.platform === 'win32' ? 'pi.cmd' : 'pi';
-			env.PI_ACP_PI_COMMAND = path.join(directory, 'node_modules', '.bin', shim);
-		}
 		return base;
-	}
-
-	private async piCommand(launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
-		if (launch.directory) {
-			const entry = path.join(launch.directory, 'node_modules', piRuntime.package, piRuntime.entry);
-			return { command: launch.command, args: [entry] };
-		}
-		return resolveCommand(process.env.PI_ACP_PI_COMMAND || 'pi', piRuntime.package, piRuntime.entry);
 	}
 
 	private async authCommand(id: AgentId, launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
@@ -377,59 +341,24 @@ export class AgentStore {
 		if (!vscode.workspace.isTrusted || !allowed(id)) { return; }
 		const linked = vscode.workspace.getConfiguration('otrion.chat').get<Record<string, string>>('usageProviders')?.[id];
 		if (linked) { return readLinkedQuota(linked, signal); }
-		if (id === 'antigravity' || id === 'qwen-code' || id === 'goose' || id === 'pi') { return; }
+		if (id === 'antigravity') { return; }
 		const launch = await this.launch(id);
 		if (!launch || signal.aborted) { return; }
-		const auth = await this.credentials(id);
-		if (auth.mode === 'key' && (id !== 'cline' || !auth.key)) { return; }
+		if ((await this.credentials(id)).mode === 'key') { return; }
 		const env = { ...process.env, ...launch.env };
-		if (id === 'cline' && auth.mode === 'key') { env.CLINE_API_KEY = auth.key; }
 		signal.throwIfAborted();
-		if (id !== 'grok' && id !== 'codex') { return readProductQuota(id, { ...launch, env }, signal); }
+		if (id === 'claude') { return readClaudeQuota({ ...launch, env }, signal); }
 		const args = id === 'codex' ? [...launch.baseArgs, 'cli', 'app-server'] : launch.args;
 		const probe = new AcpClient(id, launch.command, args, homedir(), env, () => {});
 		const close = () => probe.dispose();
 		signal.addEventListener('abort', close, { once: true });
 		try {
-			return id === 'codex' ? await probe.readCodexQuota(vscode.version) : parseAccountQuota(id, await probe.readGrokBilling(vscode.version));
+			return id === 'codex' ? await probe.readCodexQuota(vscode.version) : parseAccountQuota('grok', await probe.readGrokBilling(vscode.version));
 		} finally { signal.removeEventListener('abort', close); close(); }
 	}
 
 	async authStatus(id: AgentId, launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
 		if (!vscode.workspace.isTrusted) { return 'Unknown'; }
-		if (id === 'cursor' || id === 'pi') {
-			if (id === 'cursor' && (launch.env.CURSOR_API_KEY ?? process.env.CURSOR_API_KEY)?.trim()) { return 'CLI API key'; }
-			const cli = id === 'pi' ? await this.piCommand(launch) : { command: launch.command, args: launch.baseArgs };
-			if (!cli) { return 'Pi runtime required'; }
-			const args = id === 'pi' ? [...cli.args, '--list-models'] : [...cli.args, 'status', '--format', 'json'];
-			let output: string;
-			try {
-				const result = await promisify(execFile)(cli.command, args, { cwd: homedir(), env: { ...process.env, ...launch.env, NO_COLOR: '1' }, timeout: 10_000, windowsHide: true });
-				output = id === 'cursor' ? result.stdout : result.stdout + '\n' + result.stderr;
-			} catch (error) {
-				if (error.code !== 1) { return 'Unknown'; }
-				output = id === 'cursor' ? error.stdout ?? '' : (error.stdout ?? '') + '\n' + (error.stderr ?? '');
-			}
-			output = stripVTControlCharacters(output);
-			if (id === 'pi') {
-				if (/^provider\s+model\s+context\s+/im.test(output)) { return 'Provider configured'; }
-				return /No models available/i.test(output) ? 'No provider credentials' : 'Unknown';
-			}
-			try {
-				const account = JSON.parse(output);
-				if (account.status === 'authenticated' && account.isAuthenticated === true) { return 'Signed in'; }
-				return account.status === 'unauthenticated' && account.isAuthenticated === false ? 'Signed out' : 'Unknown';
-			} catch { return 'Unknown'; }
-		}
-		if (id === 'kilo' || id === 'opencode') {
-			const args = [...launch.baseArgs, 'auth', 'list'];
-			if (id === 'opencode') { args.push('--format', 'json', '--standalone'); }
-			try {
-				const { stdout, stderr } = await promisify(execFile)(launch.command, args, { cwd: homedir(),
-					env: { ...process.env, ...launch.env, NO_COLOR: '1' }, timeout: 10000, maxBuffer: 1_048_576, windowsHide: true });
-				return providerAccountStatus(id, stdout, stderr);
-			} catch { return 'Unknown'; }
-		}
 		if (!originalAgent(id)) {
 			const client = new AcpClient(id, launch.command, launch.args, homedir(), { ...process.env, ...launch.env }, () => {});
 			try { return await client.accountStatus(vscode.version); } finally { client.dispose(); }
@@ -458,24 +387,20 @@ export class AgentStore {
 	async signIn(id: AgentId) {
 		const launch = await this.launch(id);
 		if (!launch || !allowed(id)) { throw new Error('Install and allow this agent first.'); }
-		if (id === 'pi') {
-			if (!vscode.workspace.isTrusted) { throw new Error('Open a trusted workspace to configure Pi.'); }
-			const cli = await this.piCommand(launch);
-			if (!cli) { throw new Error('Install the Pi runtime or use the Otrion-managed adapter.'); }
-			const terminal = vscode.window.createTerminal({ name: 'Pi provider setup', shellPath: cli.command, shellArgs: cli.args, env: launch.env,
-				message: 'In Pi, enter /login to configure a model provider.', cwd: vscode.Uri.file(homedir()) });
-			terminal.show();
-			return terminal;
+		let shellPath = launch.command;
+		let args: string[];
+		if (originalAgent(id)) {
+			const cli = await this.authCommand(id, launch);
+			shellPath = cli.command;
+			args = [...cli.args];
+			if (id === 'claude') { args.push('login'); }
+			else if (vscode.env.remoteName) { args.push('--device-auth'); }
+		} else {
+			if (!vscode.workspace.isTrusted) { throw new Error('Enable the agent in a trusted workspace to sign in.'); }
+			args = [...launch.baseArgs, ...agents[id].loginArgs!];
+			if (id === 'grok' && vscode.env.remoteAuthority) { args.push('--device-auth'); }
 		}
-		if (!originalAgent(id)) {
-			const { signInWithAgent } = await import('./agentAuth');
-			return signInWithAgent(id, launch);
-		}
-		const cli = await this.authCommand(id, launch);
-		const args = [...cli.args];
-		if (id === 'claude') { args.push('login'); }
-		else if (vscode.env.remoteName) { args.push('--device-auth'); }
-		const terminal = vscode.window.createTerminal({ name: agents[id].name + ' Sign In', shellPath: cli.command, shellArgs: args, env: launch.env, cwd: vscode.Uri.file(homedir()) });
+		const terminal = vscode.window.createTerminal({ name: agents[id].name + ' Sign In', shellPath, shellArgs: args, env: launch.env, cwd: vscode.Uri.file(homedir()) });
 		terminal.show();
 		return terminal;
 	}
@@ -497,18 +422,8 @@ export class AgentStore {
 		const args = [...npm.args, 'install', '--prefix', staging, '--global=false', '--include=optional', '--no-save', '--no-package-lock', '--no-audit', '--no-fund'];
 		if (remote) { args.push('--cache', path.join(this.root, 'npm-cache')); }
 		args.push(agents[id].npm!.package + '@' + release.version);
-		if (id === 'pi') { args.push('--engine-strict', piRuntime.package + '@' + release.runtime); }
 		const env = { ...process.env, ...(remote ? remoteRuntimePath() : {}) };
-		if (id === 'grok') { env.GROK_HOME = path.join(staging, 'cli'); }
-		await promisify(execFile)(npm.command, args, { cwd: staging, env,
-			timeout: 300_000, windowsHide: true });
-		if (id === 'grok') {
-			// The npm installer extracts a standalone executable. Keep just that pinned binary.
-			const entry = process.platform === 'win32' ? 'grok.exe' : 'grok';
-			await rename(path.join(staging, 'cli', 'bin', 'grok-' + release.version + path.extname(entry)), path.join(staging, entry));
-			await rm(path.join(staging, 'cli'), { recursive: true });
-			await rm(path.join(staging, 'node_modules'), { recursive: true });
-		}
+		await promisify(execFile)(npm.command, args, { cwd: staging, env, timeout: 300_000, windowsHide: true });
 	}
 
 	async install(id: AgentId, progress?: (percent: number) => void) {
@@ -530,9 +445,9 @@ export class AgentStore {
 	async update(id: AgentId, target: string, progress?: (percent: number) => void) {
 		const launch = await this.launch(id);
 		if (!vscode.workspace.isTrusted || !launch?.release) { throw new Error('Updates require an Otrion-managed agent in a trusted workspace.'); }
-		if (versionKey(launch.release) === target) { return; }
+		if (launch.release.version === target) { return; }
 		const release = await this.availableUpdate(id, launch.release);
-		if (!release || versionKey(release) !== target) { throw new Error('The available release changed. Check for updates again.'); }
+		if (release?.version !== target) { throw new Error('The available release changed. Check for updates again.'); }
 		await this.installRelease(id, release, true, progress);
 	}
 
@@ -546,7 +461,7 @@ export class AgentStore {
 			progress?.(25);
 			const downloaded = (fraction: number) => progress?.(25 + Math.floor(fraction * 50));
 			if (agents[id].npm) { await this.installNpm(id, staging, release); }
-			else if (id === 'cursor' || id === 'goose') { await installNative(id, staging, release.archive, downloaded); }
+			else if (id === 'grok') { await installGrok(staging, fetch, release.archive, downloaded); }
 			else { await installAntigravity(staging, fetch, release.archive, downloaded); }
 			progress?.(75);
 			if (!await fileExists(path.join(staging, install.entry))) { throw new Error('The downloaded adapter is missing its entry point.'); }
@@ -555,11 +470,6 @@ export class AgentStore {
 				const env = { ...process.env, ...(remote ? remoteRuntimePath() : {}), ...agents[id].env };
 				const cli = await this.managedCommand(id, staging, install.entry, remote, env);
 				if (!cli) { throw new Error('The updated agent could not be launched.'); }
-				if (id === 'pi') {
-					// The adapter negotiates ACP before starting the separate Pi runtime.
-					const runtime = path.join(staging, 'node_modules', piRuntime.package, piRuntime.entry);
-					await promisify(execFile)(cli.command, [runtime, '--version'], { cwd: homedir(), env, timeout: 15_000, windowsHide: true });
-				}
 				const client = new AcpClient(id, cli.command, [...cli.args, ...(agents[id].args ?? [])], homedir(), env, () => {});
 				await client.checkProtocol(vscode.version);
 			}

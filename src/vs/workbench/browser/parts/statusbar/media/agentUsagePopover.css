@@ -62,7 +62,6 @@
 	mask: radial-gradient(closest-side, transparent calc(100% - 2px), black calc(100% - 1.5px));
 }
 .otrion-usage-popover .usage-provider > .codicon { color: var(--vscode-descriptionForeground); }
-.otrion-usage-popover .usage-session strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 695px) {
 	.otrion-usage-popover { flex-direction: column; align-items: stretch; max-height: 75vh; }
 	.otrion-usage-popover .usage-pane { width: min(376px, calc(100vw - 20px)); min-height: 0; }

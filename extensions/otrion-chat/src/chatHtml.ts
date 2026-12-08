@@ -89,19 +89,21 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				<span class="composer-placeholder" aria-hidden="true">${placeholder}</span>
 			</div>
 			<div class="controls">
+				<button id="context" type="button" class="icon-button" aria-controls="context-panel" aria-expanded="false" aria-haspopup="true" aria-label="Add context" title="Add context">${icon('M12 5v14M5 12h14')}</button>
 				<button id="mode" type="button" aria-label="Agent mode" aria-controls="mode-panel" aria-expanded="false" title="Agent mode">Mode</button>
 				<button id="model" type="button" aria-controls="model-panel" aria-expanded="false" aria-label="Model settings"><span id="model-name">Model</span></button>
-				<button id="context" type="button" class="icon-button" aria-controls="context-panel" aria-expanded="false" aria-label="Session workspace">
-					${icon('M3 7V5h6l2 2h10v12H3z')}
-				</button>
-				<button id="attach-image" type="button" class="icon-button" aria-label="Attach images" title="Attach images">${icon('M3 5h18v14H3z M3 16l5-5 4 4 3-3 6 6 M16 9h.01')}</button>
-				<button id="attach" type="button" class="icon-button" aria-label="Attach files" title="Attach files">${icon('M8 13l7-7a3 3 0 0 1 4.2 4.2l-9 9a5 5 0 0 1-7.1-7.1l9.2-9.2m-6.2 12.2a1.4 1.4 0 0 0 2 2l8.4-8.4')}</button>
+				<span class="controls-spacer"></span>
 				<button id="send" class="primary" type="submit" aria-label="Send message" title="Send message (Enter)" disabled>${arrow}</button>
 				<button id="stop" class="primary" type="button" aria-label="Stop response" title="Stop response" hidden><span class="square"></span></button>
 			</div>
 		</form>
-		<section id="context-panel" class="popover" aria-label="Session workspace" hidden>
-			<h2>Session workspace</h2>
+		<section id="context-panel" class="popover menu-choices" aria-labelledby="context-title" hidden>
+			<h2 id="context-title">Add context</h2>
+			<button type="button" data-add="attach">${icon('M8 13l7-7a3 3 0 0 1 4.2 4.2l-9 9a5 5 0 0 1-7.1-7.1l9.2-9.2m-6.2 12.2a1.4 1.4 0 0 0 2 2l8.4-8.4')}<span>Files</span></button>
+			<button type="button" data-add="image">${icon('M3 5h18v14H3z M3 16l5-5 4 4 3-3 6 6 M16 9h.01')}<span>Images</span></button>
+			<button type="button" data-add="folder">${icon('M3 7V5h6l2 2h10v12H3z')}<span>Folder</span></button>
+			<button type="button" data-add="mention">${icon('M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1')}<span>Mentions</span></button>
+			<button type="button" data-add="command">${icon('M4 4h16v16H4z M14.5 7.5l-5 9')}<span>Commands</span></button>
 			<div class="context-row"><span>Workspace</span><strong id="workspace"></strong></div>
 		</section>
 	</footer>
