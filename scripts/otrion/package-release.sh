@@ -31,7 +31,19 @@ resources="$app/resources/app"
 if [[ "$platform" == darwin ]]; then
   resources="$app/Otrion.app/Contents/Resources/app"
 fi
-test -f "$resources/extensions/otrion-dev-containers/dist/extension.js"
+# Verify the Otrion build registrations against the packaged extension entry points.
+node --input-type=module - "$resources" <<'NODE'
+import { accessSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { otrionExtensionDirectories } from './build/npm/otrionExtensions.ts';
+
+for (const directory of otrionExtensionDirectories) {
+  const extension = resolve(process.argv[2], directory);
+  const { main } = JSON.parse(readFileSync(resolve(extension, 'package.json'), 'utf8'));
+  accessSync(resolve(extension, main));
+}
+NODE
+test -s "$resources/extensions/otrion-chat/media/markdown.js"
 test -f "$resources/extensions/otrion-dev-containers/resources/start-server.sh"
 node "$resources/node_modules.asar.unpacked/@devcontainers/cli/devcontainer.js" --version
 case "$platform" in
