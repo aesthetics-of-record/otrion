@@ -4,10 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/auxiliaryBarPart.css';
-import { $, addDisposableListener, getWindow } from '../../../../base/browser/dom.js';
-import { StandardMouseEvent } from '../../../../base/browser/mouseEvent.js';
-import { URI } from '../../../../base/common/uri.js';
-import { CodeDataTransfers } from '../../../../platform/dnd/browser/dnd.js';
+import { OtrionSessionTabs } from './otrionSessionTabs.js';
 import { localize } from '../../../../nls.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
@@ -30,7 +27,7 @@ import { LayoutPriority } from '../../../../base/browser/ui/splitview/splitview.
 import { ToggleSidebarPositionAction } from '../../actions/layoutActions.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { AbstractPaneCompositePart, CompositeBarPosition } from '../paneCompositePart.js';
-import { ActionsOrientation } from '../../../../base/browser/ui/actionbar/actionbar.js';
+import { ActionsOrientation, IActionViewItem } from '../../../../base/browser/ui/actionbar/actionbar.js';
 import { IPaneCompositeBarOptions } from '../paneCompositeBar.js';
 import { IMenuService, MenuId, SubmenuItemAction } from '../../../../platform/actions/common/actions.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -39,9 +36,16 @@ import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { VisibleViewContainersTracker } from '../visibleViewContainersTracker.js';
 import { Extensions } from '../../panecomposite.js';
 import { IToolBarResponsiveBehaviorOptions } from '../../../../base/browser/ui/toolbar/toolbar.js';
-import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
-import { Codicon } from '../../../../base/common/codicons.js';
-import { ThemeIcon } from '../../../../base/common/themables.js';
+import { Delayer } from '../../../../base/common/async.js';
+import { onUnexpectedError } from '../../../../base/common/errors.js';
+import { MicrotaskDelay } from '../../../../base/common/symbols.js';
+
+/**
+ * A title action view item that knows the width it needs because it does not shrink, such as a split button with a label.
+ */
+interface IActionViewItemWithMinimumWidth extends IActionViewItem {
+	getMinimumWidth(): number | undefined;
+}
 
 interface IAuxiliaryBarPartConfiguration {
 	position: ActivityBarPosition;
@@ -87,6 +91,11 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 	readonly priority = LayoutPriority.Low;
 
 	private configuration: IAuxiliaryBarPartConfiguration;
+	/** The widths split buttons last reported, which the title toolbar uses while a button is in the overflow. */
+	private splitButtonMinWidths = new WeakMap<SubmenuItemAction, number>();
+	/** The split buttons whose live view item last reported its own width, which the title toolbar moves into the overflow last. */
+	private readonly selfSizingSplitButtonIds = new Set<string>();
+	private readonly splitButtonRefit = this._register(new Delayer<void>(MicrotaskDelay));
 	private readonly visibleViewContainersTracker: VisibleViewContainersTracker;
 
 	constructor(
@@ -154,136 +163,22 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 				this.onDidChangeActivityBarLocation();
 			}
 		}));
+
+		this._register(keybindingService.onDidUpdateKeybindings(() => this.remeasureSplitButtons()));
 	}
 
 	protected override createTitleArea(parent: HTMLElement): HTMLElement | undefined {
 		const area = super.createTitleArea(parent);
-		if (!area) { return area; }
-		const strip = $('.otrion-session-tabs');
-		strip.setAttribute('aria-label', localize('otrionSessionTabs', "Chat sessions"));
-		area.prepend(strip);
-		const key = 'otrion.chat.tabs';
-		const keys = new Set([key]);
-		const getTabs = () => this.contextKeyService.getContextKeyValue<{ id: string; title: string; agent: string; logo?: string; active: boolean; saved: boolean; busy?: boolean }[]>(key) ?? [];
-		let selected: string | undefined;
-		const render = () => {
-			const tabs = getTabs();
-			const offset = strip.scrollLeft;
-			const focused = (strip.ownerDocument.activeElement as HTMLElement | null)?.dataset.session;
-			strip.replaceChildren();
-			for (const tab of tabs) {
-				const item = $('.otrion-session-tab');
-				item.classList.toggle('selected', tab.active);
-				const button = document.createElement('button');
-				const label = $('span.otrion-session-title');
-				label.textContent = tab.title;
-				if (tab.busy) {
-					const spinner = renderIcon(ThemeIcon.modify(Codicon.loading, 'spin'));
-					spinner.classList.add('otrion-session-busy');
-					spinner.setAttribute('aria-hidden', 'true');
-					button.append(spinner);
-				} else if (tab.logo && /^[a-zA-Z0-9+/]+=*$/.test(tab.logo)) {
-					const logo = $('i.otrion-agent-icon');
-					logo.setAttribute('aria-hidden', 'true');
-					logo.style.maskImage = 'url(data:image/svg+xml;base64,' + tab.logo + ')';
-					button.append(logo);
-				}
-				button.setAttribute('aria-label', tab.busy
-					? localize('otrionSessionTabBusy', "{0} · {1}, working", tab.agent, tab.title)
-					: tab.agent + ' · ' + tab.title);
-				button.append(label);
-				button.draggable = true;
-				button.title = tab.agent + ' · ' + tab.title;
-				button.dataset.session = tab.id;
-				button.setAttribute('aria-pressed', String(tab.active));
-				item.append(button);
-				strip.append(item);
-			}
-			strip.scrollLeft = offset;
-			if (focused) { strip.querySelector<HTMLElement>(`[data-session="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true }); }
-			const next = tabs.find(tab => tab.active)?.id;
-			if (selected !== next) { strip.querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
-			selected = next;
-		};
-		const sessionButton = (event: Event) => (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-session]');
-		this._register(addDisposableListener(strip, 'click', event => {
-			const id = sessionButton(event)?.dataset.session;
-			if (id) { void this.commandService.executeCommand('otrion.chat.activateTab', id); }
-		}));
-		this._register(addDisposableListener(strip, 'auxclick', event => {
-			const id = sessionButton(event)?.dataset.session;
-			if (event.button === 1 && id) { event.preventDefault(); void this.commandService.executeCommand('otrion.chat.closeTab', id); }
-		}));
-		this._register(addDisposableListener(strip, 'wheel', (event: WheelEvent) => {
-			if (event.ctrlKey || event.deltaX || !event.deltaY || strip.scrollWidth <= strip.clientWidth) { return; }
-			event.preventDefault();
-			const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
-			strip.scrollLeft += event.deltaY * scale;
-		}, { passive: false }));
-		this._register(addDisposableListener(strip, 'dragstart', event => {
-			const id = sessionButton(event)?.dataset.session;
-			if (!id || !event.dataTransfer) { return; }
-			const resource = URI.from({ scheme: 'otrion-session', path: '/' + id });
-			event.dataTransfer.effectAllowed = 'copyMove';
-			event.dataTransfer.setData(CodeDataTransfers.EDITORS, JSON.stringify([{ resource, options: { override: 'otrion.chat.session', pinned: true } }]));
-			event.stopPropagation();
-		}));
-		const showTabMenu = (button: HTMLButtonElement, anchor: StandardMouseEvent | HTMLElement) => {
-			const tabs = getTabs();
-			const id = button.dataset.session!;
-			const index = tabs.findIndex(tab => tab.id === id);
-			if (index < 0) { return; }
-			const action = (mode: string, label: string, enabled = true) => toAction({
-				id: 'otrion.chat.close.' + mode, label, enabled, run: () => this.commandService.executeCommand('otrion.chat.closeTab', id, mode)
-			});
-			this.contextMenuService.showContextMenu({ getAnchor: () => anchor, getActions: () => [
-				action('one', localize('otrionCloseTab', "Close")),
-				action('others', localize('otrionCloseOthers', "Close Others"), tabs.length > 1),
-				action('right', localize('otrionCloseRight', "Close to the Right"), index < tabs.length - 1),
-				action('saved', localize('otrionCloseSaved', "Close Saved"), tabs.some(tab => tab.saved)),
-				action('all', localize('otrionCloseAll', "Close All")),
-			] });
-		};
-		this._register(addDisposableListener(strip, 'contextmenu', event => {
-			const button = sessionButton(event);
-			if (!button) { return; }
-			event.preventDefault();
-			event.stopPropagation();
-			showTabMenu(button, new StandardMouseEvent(getWindow(strip), event));
-		}));
-		this._register(addDisposableListener(strip, 'keydown', event => {
-			const button = sessionButton(event);
-			if (button && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
-				event.preventDefault();
-				event.stopPropagation();
-				showTabMenu(button, button);
-			}
-		}));
-		const sidebarKey = 'otrion.chat.sessionsSidebarOpen';
-		const sidebarKeys = new Set([sidebarKey]);
-		let addedWidth = 0;
-		this._register(this.contextKeyService.onDidChangeContext(event => {
-			if (!event.affectsSome(sidebarKeys)) { return; }
-			const part = Parts.AUXILIARYBAR_PART;
-			if (this.layoutService.isAuxiliaryBarMaximized() || !this.layoutService.isVisible(part)) { addedWidth = 0; return; }
-			const size = this.layoutService.getSize(part);
-			if (this.contextKeyService.getContextKeyValue<boolean>(sidebarKey)) {
-				this.layoutService.setSize(part, { ...size, width: size.width + 220 });
-				addedWidth = this.layoutService.getSize(part).width - size.width;
-			} else if (addedWidth > 0) {
-				this.layoutService.setSize(part, { ...size, width: Math.max(this.minimumWidth, size.width - addedWidth) });
-				addedWidth = 0;
-			}
-		}));
-		this._register(this.contextKeyService.onDidChangeContext(e => { if (e.affectsSome(keys)) { render(); } }));
-		render();
+		if (area) {
+			this._register(this.instantiationService.createInstance(OtrionSessionTabs, area, this.minimumWidth));
+		}
 		return area;
 	}
 
 	private onDidChangeAutoHideViewContainers(e: { before: number; after: number }): void {
 		// Only update if auto-hide is enabled and composite bar would show
 		const autoHide = this.configurationService.getValue<boolean>(LayoutSettings.ACTIVITY_BAR_AUTO_HIDE);
-		if (autoHide && (this.configuration.position === ActivityBarPosition.TOP || this.configuration.position === ActivityBarPosition.BOTTOM)) {
+		if (autoHide && this.configuration.position !== ActivityBarPosition.HIDDEN) {
 			const visibleBefore = e.before > 1;
 			const visibleAfter = e.after > 1;
 			if (visibleBefore !== visibleAfter) {
@@ -298,9 +193,75 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 			kind: 'all',
 			minItems: 0,
 			overflowFrom: 'start',
+			overflowsLast: action => this.selfSizingSplitButtonIds.has(action.id),
 			actionMinWidth: 22,
-			getActionMinWidth: action => action instanceof SubmenuItemAction && action.item.isSplitButton ? 36 : undefined,
+			getActionMinWidth: action => action instanceof SubmenuItemAction && action.item.isSplitButton ? this.getSplitButtonMinWidth(action) : undefined,
 		};
+	}
+
+	/**
+	 * The width a split button reports for itself, so that it moves into the overflow whole before it covers its neighbors,
+	 * or 36px. While the button is in the overflow it has no view item to ask, so its last reported width is used. When the
+	 * button comes back or is shown and reports another width, such as after the theme or zoom changed, the toolbar is
+	 * fitted again.
+	 */
+	private getSplitButtonMinWidth(action: SubmenuItemAction): number {
+		const toolBar = this.toolBar;
+		for (let index = 0; toolBar && index < toolBar.getItemsLength(); index++) {
+			if (toolBar.getItemAction(index) === action) {
+				const viewItem = toolBar.getItemViewItem(index);
+				if (!this.hasMinimumWidth(viewItem)) {
+					this.splitButtonMinWidths.delete(action);
+					this.selfSizingSplitButtonIds.delete(action.id);
+					return 36;
+				}
+				this.selfSizingSplitButtonIds.add(action.id);
+				const width = viewItem.getMinimumWidth();
+				if (width === undefined) {
+					this.splitButtonMinWidths.delete(action);
+					return 36;
+				}
+				if (this.splitButtonMinWidths.get(action) !== width) {
+					this.splitButtonMinWidths.set(action, width);
+					this.refitSplitButtons();
+				}
+				return width;
+			}
+		}
+		return this.splitButtonMinWidths.get(action) ?? 36;
+	}
+
+	private hasMinimumWidth(item: IActionViewItem | undefined): item is IActionViewItemWithMinimumWidth {
+		const candidate = item as Partial<IActionViewItemWithMinimumWidth> | undefined;
+		return typeof candidate?.getMinimumWidth === 'function';
+	}
+
+	/**
+	 * Forgets the widths split buttons last reported, as the theme changed while they may be in the overflow, and fits the
+	 * toolbar again: a button then comes back to report its width, and moves into the overflow again before it is painted if
+	 * it does not fit.
+	 */
+	private remeasureSplitButtons(): void {
+		this.splitButtonMinWidths = new WeakMap();
+		this.refitSplitButtons();
+	}
+
+	/** Fits the toolbar again once the current fit is done, while it shows a split button that sizes itself. */
+	private refitSplitButtons(): void {
+		if (!this.showsSelfSizingSplitButton()) {
+			return;
+		}
+		this.splitButtonRefit.trigger(() => {
+			if (this.showsSelfSizingSplitButton()) {
+				this.toolBar?.relayout();
+			}
+		}).catch(onUnexpectedError);
+	}
+
+	/** Whether the current title toolbar has a split button that sizes itself, shown or in the overflow. */
+	private showsSelfSizingSplitButton(): boolean {
+		const toolBar = this.toolBar;
+		return !!toolBar && [...this.selfSizingSplitButtonIds].some(id => toolBar.hasPrimaryAction(id));
 	}
 
 	private resolveConfiguration(): IAuxiliaryBarPartConfiguration {
@@ -323,6 +284,7 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 
 	override updateStyles(): void {
 		super.updateStyles();
+		this.remeasureSplitButtons();
 
 		const container = assertReturnsDefined(this.getContainer());
 		container.style.backgroundColor = this.getColor(SIDE_BAR_BACKGROUND) || '';
@@ -408,19 +370,11 @@ export class AuxiliaryBarPart extends AbstractPaneCompositePart {
 			return false;
 		}
 
-		// Check if auto-hide is enabled and there's only one visible view container
-		// while the activity bar is configured to be top or bottom.
-		if (this.configuration.position === ActivityBarPosition.TOP || this.configuration.position === ActivityBarPosition.BOTTOM) {
-			const autoHide = this.configurationService.getValue<boolean>(LayoutSettings.ACTIVITY_BAR_AUTO_HIDE);
-			if (autoHide) {
-				// Use visible composite count from the composite bar if available (considers pinned state),
-				// otherwise fall back to the tracker's count (based on active view descriptors).
-				// Note: We access paneCompositeBar directly to avoid circular calls with getVisiblePaneCompositeIds()
-				const visibleCount = this.visibleViewContainersTracker.visibleCount;
-				if (visibleCount <= 1) {
-					return false;
-				}
-			}
+		// Auto-hide applies irrespective of the activity bar location
+		// (including the default one) when there is only one visible view container.
+		const autoHide = this.configurationService.getValue<boolean>(LayoutSettings.ACTIVITY_BAR_AUTO_HIDE);
+		if (autoHide && this.visibleViewContainersTracker.visibleCount <= 1) {
+			return false;
 		}
 
 		return true;

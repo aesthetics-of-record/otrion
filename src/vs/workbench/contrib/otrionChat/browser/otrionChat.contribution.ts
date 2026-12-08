@@ -3,6 +3,7 @@
 import './media/otrionChat.css';
 import { $, addDisposableListener, append, EventType, getWindow } from '../../../../base/browser/dom.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { Codicon } from '../../../../base/common/codicons.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
@@ -16,13 +17,13 @@ import { IEditorContribution } from '../../../../editor/common/editorCommon.js';
 import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
 import { ITextModel } from '../../../../editor/common/model.js';
 import { localize, localize2 } from '../../../../nls.js';
-import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+import { Action2, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
-import { ResourceContextKey } from '../../../common/contextkeys.js';
+import { ActiveAuxiliaryContext, ResourceContextKey } from '../../../common/contextkeys.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 
@@ -32,6 +33,18 @@ const focusComposerId = '_otrion.chat.focusComposer';
 const addSelectionId = 'otrion.chat.addSelection';
 const toggleChatId = 'otrion.chat.toggle';
 const category = localize2('otrionCategory', "Otrion");
+
+MenuRegistry.appendMenuItem(MenuId.AuxiliaryBarTitle, {
+	command: {
+		id: 'otrion.chat.toggleSessions',
+		title: localize('toggleOtrionSessions', "Toggle Agent Sessions Sidebar"),
+		icon: Codicon.layoutSidebarRight,
+		toggled: ContextKeyExpr.has('otrion.chat.sessionsSidebarOpen'),
+	},
+	group: 'navigation',
+	order: 2,
+	when: ActiveAuxiliaryContext.isEqualTo('workbench.view.extension.otrion-chat')
+});
 
 /** The file shown in an editor, if chat agents can read it. Untitled and virtual documents have none. */
 function chatFile(editor: ICodeEditor): URI | undefined {

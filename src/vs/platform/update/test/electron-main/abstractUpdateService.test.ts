@@ -304,6 +304,24 @@ suite('AbstractUpdateService', () => {
 		assert.deepStrictEqual(service.lastDownload, { version: '0.1.20' });
 	});
 
+	test('keeps a prepared Otrion release through the next check and restart', async () => {
+		const clock = sinon.useFakeTimers();
+		try {
+			const service = createService('default', { otrionUpdateRepository: 'owner/repo', supportsUpdateOverwrite: true });
+			await service.whenInitialized;
+			service.setLatestVersionResult(Promise.resolve(false));
+			const update = { version: '0.1.24' };
+			service.forceState(State.Ready(update, false, false));
+
+			await clock.tickAsync(5 * 60 * 1000);
+			assert.deepStrictEqual(service.state, State.Ready(update, false, false));
+			await service.quitAndInstall();
+			assert.deepStrictEqual(service.state, State.Restarting(update));
+		} finally {
+			clock.restore();
+		}
+	});
+
 	test('a delayed offer refresh cannot replace a download check or revive disabled updates', async () => {
 		const service = createService('manual', { otrionUpdateRepository: 'owner/repo' });
 		await service.whenInitialized;

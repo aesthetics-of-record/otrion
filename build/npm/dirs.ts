@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { existsSync } from 'fs';
+import { otrionExtensionDirectories } from './otrionExtensions.ts';
 
 /**
  * Members of the main pnpm workspace (`pnpm-workspace.yaml` at the repository root), in a fixed
@@ -49,8 +50,7 @@ export const workspaceMembers = [
 	'extensions/microsoft-authentication',
 	'extensions/notebook-renderers',
 	'extensions/npm',
-	'extensions/otrion-dev-containers',
-	'extensions/otrion-remote-ssh',
+	'extensions/pdf-preview',
 	'extensions/php-language-features',
 	'extensions/references-view',
 	'extensions/search-result',
@@ -72,6 +72,7 @@ export const workspaceMembers = [
 	'test/scenario',
 	'test/smoke',
 	'test/unit',
+	...otrionExtensionDirectories,
 ];
 
 /**
