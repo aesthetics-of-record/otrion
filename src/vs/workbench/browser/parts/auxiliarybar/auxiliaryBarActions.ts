@@ -87,18 +87,6 @@ MenuRegistry.appendMenuItem(MenuId.AuxiliaryBarTitle, {
 		ActiveAuxiliaryContext.notEqualsTo('workbench.view.extension.otrion-chat'))
 });
 
-MenuRegistry.appendMenuItem(MenuId.AuxiliaryBarTitle, {
-	command: {
-		id: 'otrion.chat.toggleSessions',
-		title: localize('toggleOtrionSessions', "Toggle Agent Sessions Sidebar"),
-		icon: Codicon.layoutSidebarRight,
-		toggled: ContextKeyExpr.has('otrion.chat.sessionsSidebarOpen'),
-	},
-	group: 'navigation',
-	order: 2,
-	when: ActiveAuxiliaryContext.isEqualTo('workbench.view.extension.otrion-chat')
-});
-
 registerAction2(class extends Action2 {
 	constructor() {
 		super({
