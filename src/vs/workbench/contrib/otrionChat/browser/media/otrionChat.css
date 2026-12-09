@@ -3,8 +3,9 @@
 .monaco-editor .otrion-add-to-chat {
 	display: flex;
 	align-items: center;
-	gap: var(--vscode-spacing-size80);
-	padding: var(--vscode-spacing-size40) var(--vscode-spacing-size80) var(--vscode-spacing-size40) var(--vscode-spacing-size120);
+	gap: var(--vscode-spacing-size120);
+	/* The shortcut chip keeps an even inset from the top, right and bottom edges, so its corners follow the outer ones. */
+	padding: var(--vscode-spacing-size40) var(--vscode-spacing-size40) var(--vscode-spacing-size40) var(--vscode-spacing-size120);
 	border: var(--vscode-strokeThickness) solid var(--vscode-editorWidget-border, transparent);
 	border-radius: var(--vscode-cornerRadius-large);
 	background-color: var(--vscode-editorWidget-background);
@@ -17,12 +18,16 @@
 	z-index: 100;
 }
 
+.monaco-editor .otrion-add-to-chat:has(> .otrion-add-to-chat-keybinding[hidden]) {
+	padding-right: var(--vscode-spacing-size120);
+}
+
 .monaco-editor .otrion-add-to-chat:hover {
 	background-image: linear-gradient(var(--vscode-toolbar-hoverBackground), var(--vscode-toolbar-hoverBackground));
 }
 
 .monaco-editor .otrion-add-to-chat-keybinding {
-	padding: 0 var(--vscode-spacing-size40);
+	padding: var(--vscode-spacing-size20) var(--vscode-spacing-size60);
 	border: var(--vscode-strokeThickness) solid var(--vscode-keybindingLabel-border, transparent);
 	border-radius: var(--vscode-cornerRadius-small);
 	background-color: var(--vscode-keybindingLabel-background);
