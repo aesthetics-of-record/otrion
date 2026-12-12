@@ -86,6 +86,7 @@ export interface AccountQuota {
 }
 
 interface AcpResult {
+	data?: { name: string; authStatus?: string; tools?: Record<string, unknown>; toolsError?: unknown; serverCapabilities?: unknown; runtimeStatus?: string }[];
 	account?: { type: string; planType?: string } | null;
 	rateLimits?: RateLimits;
 	rateLimitsByLimitId?: Record<string, RateLimits>;
@@ -202,6 +203,12 @@ export class AcpClient {
 		this.#codexAppServer = true;
 		await this.#request('initialize', { clientInfo: { name: 'otrion', title: 'Otrion', version } }, 5000);
 		this.#write({ method: 'initialized' });
+	}
+
+	async codexMcpStatus(version: string, serverName: string) {
+		await this.#initializeAppServer(version);
+		const result = await this.#request('mcpServerStatus/list', { serverName, detail: 'toolsAndAuthOnly' }, 20000);
+		return result.data?.find(entry => entry.name === serverName);
 	}
 
 	async setCodexPluginEnabled(version: string, plugin: string, enabled: boolean) {

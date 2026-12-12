@@ -3,6 +3,31 @@
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { AgentId } from './agentCatalog';
+import type { PluginEntry } from './agentPlugins';
+
+// Only indices and descriptions cross the webview boundary.
+export const skillFiles = new WeakMap<PluginEntry, string[]>();
+
+export async function skillDescription(file: string) {
+	try {
+		const stat = await lstat(file);
+		if (!stat.isFile() || stat.size > 512 * 1024) { return; }
+		const front = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(await readFile(file, 'utf8'))?.[1];
+		const field = /^description:[ \t]*(.*(?:\r?\n[ \t]+[^\r\n]*)*)/m.exec(front ?? '')?.[1];
+		return field?.replace(/^[>|][+-]?\s*/, '').replace(/^(['"])(.*)\1$/, '$2').replace(/\s+/g, ' ').trim().slice(0, 500);
+	} catch { return; }
+}
+
+export function publicLink(value: unknown) {
+	if (typeof value !== 'string' || value.length > 500 || !URL.canParse(value)) { return; }
+	const url = new URL(value);
+	if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) { return url.href; }
+	return undefined;
+}
+
+function label(value: unknown, max = 120) {
+	return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : undefined;
+}
 
 // Inspect only conventional files under an installed plugin. Never follow paths from the manifest.
 async function manifest(root: string, file: string) {
@@ -16,13 +41,13 @@ async function manifest(root: string, file: string) {
 
 /** Count actual SKILL.md files in skills/ and grouped collections such as architect/skills/. */
 async function installedSkills(root: string) {
-	const names: string[] = [];
+	const names: { name: string; file: string }[] = [];
 	const queue = [{ path: root, name: '', depth: 0, collection: false }];
 	for (let i = 0; i < queue.length; i++) {
 		const { path, name, depth, collection } = queue[i];
 		const children = await readdir(path, { withFileTypes: true }).catch(() => []);
 		if (collection && children.some(child => child.isFile() && child.name === 'SKILL.md')) {
-			names.push(name);
+			names.push({ name, file: join(path, 'SKILL.md') });
 			continue;
 		}
 		for (const child of children) {
@@ -34,7 +59,7 @@ async function installedSkills(root: string) {
 			}
 		}
 	}
-	return names.sort();
+	return names.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export async function pluginInventory(id: AgentId, row: { source?: { path?: string }; installPath?: string; path?: string }) {
@@ -43,9 +68,11 @@ export async function pluginInventory(id: AgentId, row: { source?: { path?: stri
 	const folders = await readdir(directory, { withFileTypes: true }).catch(() => []);
 	const has = (name: string) => folders.some(file => file.isDirectory() && file.name === name);
 	const components = ['skills', 'commands', 'agents', 'hooks'].filter(has);
-	const skillNames = await installedSkills(directory);
-	const metadata = '.' + id + '-plugin';
-	const plugin = has(metadata) ? await manifest(join(directory, metadata), 'plugin.json') : undefined;
+	const skills = await installedSkills(directory);
+	const metadata = id === 'grok' && has('.cursor-plugin') ? '.cursor-plugin' : '.' + id + '-plugin';
+	const base = await manifest(directory, 'plugin.json');
+	const specific = has(metadata) ? await manifest(join(directory, metadata), 'plugin.json') : undefined;
+	const plugin = { ...base, ...specific };
 	const servers = plugin?.mcpServers;
 	if (plugin?.hooks && !components.includes('hooks')) { components.push('hooks'); }
 	const names: string[] = [];
@@ -61,5 +88,13 @@ export async function pluginInventory(id: AgentId, row: { source?: { path?: stri
 			}
 		}
 	}
-	return { components, skillNames, names: names.filter(name => /^[\w][\w.-]{0,159}$/.test(name)) };
+	return {
+		components, skills, names: names.filter(name => /^[\w][\w.-]{0,159}$/.test(name)),
+		displayName: label(plugin.interface?.displayName ?? plugin.displayName),
+		author: label(plugin.author?.name ?? plugin.author),
+		description: label(plugin.description, 600),
+		website: publicLink(plugin.homepage ?? plugin.interface?.websiteURL),
+		repository: publicLink(plugin.repository?.url ?? plugin.repository),
+		version: label(plugin.version, 64),
+	};
 }

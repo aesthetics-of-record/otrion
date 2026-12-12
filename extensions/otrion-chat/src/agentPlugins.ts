@@ -1,8 +1,9 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
+import { isAbsolute } from 'node:path';
 import type { AgentId } from './agentCatalog';
-import { agentServers, grokInspection, runCli, toggleServer, type AgentServer, type NativeCommand } from './agentCli';
-import { pluginInventory } from './pluginInventory';
+import { agentServers, grokInspection, mcpAuth, runCli, toggleServer, type AgentServer, type NativeCommand } from './agentCli';
+import { pluginInventory, skillDescription, skillFiles } from './pluginInventory';
 import { cursorMarket, cursorRepository, publicPlugins } from './pluginCatalog';
 import { standaloneSkills } from './agentSkills';
 import { AcpClient } from './acp';
@@ -12,6 +13,13 @@ export type PluginAction = 'removeServer' | 'enableServer' | 'disableServer' | '
 export interface PluginEntry {
 	kind?: 'mcp' | 'skill';
 	owner?: string;
+	author?: string;
+	displayName?: string;
+	website?: string;
+	repository?: string;
+	skillDescriptions?: (string | undefined)[];
+	childIndex?: number;
+	canOpenSkill?: boolean;
 	issue?: string;
 	cursorTarget?: string;
 	skillFile?: string;
@@ -25,6 +33,23 @@ export interface PluginEntry {
 	description?: string;
 	components: string[];
 	actions: PluginAction[];
+}
+
+async function describe(entry: PluginEntry, inventory: Awaited<ReturnType<typeof pluginInventory>>) {
+	if (!inventory) { return; }
+	entry.author = inventory.author;
+	entry.displayName = inventory.displayName;
+	entry.description ||= inventory.description;
+	entry.website = inventory.website;
+	entry.repository = inventory.repository;
+	entry.version ||= inventory.version;
+	if (inventory.skills.length) {
+		const files = inventory.skills.map(skill => skill.file);
+		skillFiles.set(entry, files);
+		entry.canOpenSkill = true;
+		entry.skills = inventory.skills.map(skill => skill.name);
+		entry.skillDescriptions = await Promise.all(files.map(skillDescription));
+	}
 }
 
 const namePattern = /^[\w][\w.-]{0,159}$/;
@@ -97,9 +122,13 @@ export async function parsePlugins(id: AgentId, page: PluginPage, output: string
 		const safeNames = names.map(name => label(name, namePattern)).filter(Boolean);
 		if (row.has_mcp && !safeNames.length) { components.push('MCP'); }
 		const version = label(row.version, /^[\w.+-]{1,64}$/);
-		entries.push({ name, market, scope, enabled, actions, components, skills: inventory?.skillNames ?? (Array.isArray(row.components?.skills) ? row.components.skills.map((s: { name?: string }) => label(s?.name, namePattern)).filter(Boolean) : undefined),
+		const skills = row.components?.skills ?? row.skills;
+		const entry: PluginEntry = { name, market, scope, enabled, actions, components,
+			skills: Array.isArray(skills) ? skills.map(s => label(typeof s === 'string' ? s : s?.name, namePattern)).filter(Boolean) : undefined,
 			servers: safeNames.map(name => ({ name, status: 'Not checked' })), version: version === 'unknown' ? undefined : version,
-			description: typeof row.description === 'string' ? row.description.slice(0, 250) : undefined });
+			description: typeof row.description === 'string' ? row.description.slice(0, 250) : undefined };
+		await describe(entry, inventory);
+		entries.push(entry);
 	}
 	return entries;
 }
@@ -118,7 +147,7 @@ export async function listPlugins(id: AgentId, native: NativeCommand, cwd: strin
 			const servers = inventory?.names.map(name => ({ name, status: 'Not checked' as const }));
 			const own = entries.find(item => item.name === name);
 			if (own) {
-				own.skills = inventory?.skillNames;
+				await describe(own, inventory);
 				if (servers?.length) { own.servers = servers; }
 				own.enabled = plugin.enabled;
 				own.actions = own.actions.filter(action => action !== (plugin.enabled ? 'enable' : 'disable'));
@@ -129,7 +158,9 @@ export async function listPlugins(id: AgentId, native: NativeCommand, cwd: strin
 			if (provides?.skills && Number.isInteger(provides.skills)) { components.push(provides.skills + ' skills'); }
 			if (provides?.hooks) { components.push('Hooks'); }
 			if (provides?.mcpServers) { components.push('MCP'); }
-			entries.push({ name, market: 'Grok Build', components, skills: inventory?.skillNames, servers, actions: [], enabled: plugin.enabled });
+			const entry: PluginEntry = { name, market: 'Grok Build', components, servers, actions: [], enabled: plugin.enabled };
+			await describe(entry, inventory);
+			entries.push(entry);
 		}
 	}
 	return entries;
@@ -255,4 +286,49 @@ export async function changePlugin(id: AgentId, native: NativeCommand, cwd: stri
 		if (id === 'grok' && action === 'install') { args.push('--trust'); }
 	}
 	await runCli(id, native, cwd, args, 120_000, 4 * 1024 * 1024);
+}
+
+export async function checkServer(id: AgentId, native: NativeCommand, cwd: string, server: AgentServer, version: string): Promise<AgentServer> {
+	const { name } = server;
+	if (server.enabled === false || server.status === 'Disabled') { return server; }
+	if (id === 'codex') {
+		const app = new AcpClient(id, native.command, [...native.args, 'cli', 'app-server'], cwd, native.env, () => {});
+		try {
+			const info = await app.codexMcpStatus(version, name);
+			if (!info) { throw new Error('Server unavailable.'); }
+			const auth = mcpAuth(info.authStatus);
+			const tools = Object.keys(info.tools ?? {}).filter(tool => /^[\w.:-]{1,160}$/.test(tool));
+			const status = auth === 'Needs auth' ? 'Needs auth' : info.toolsError || info.runtimeStatus === 'failed' ? 'Failed'
+				: info.serverCapabilities || tools.length ? 'Connected' : 'Not checked';
+			return { ...server, auth, status, tools: status === 'Connected' ? tools : undefined };
+		} finally { app.dispose(); }
+	}
+	if (id === 'grok' && /^[\w][\w.:-]{0,159}$/.test(name)) {
+		// A failed handshake can still return a structured diagnostic on stdout.
+		const raw = await runCli(id, native, cwd, ['mcp', 'doctor', '--json', name], 20000).catch(error => {
+			if (error.code === 1 && typeof error.stdout === 'string') { return error.stdout; }
+			throw error;
+		});
+		const result = JSON.parse(raw).servers?.find((item: { name?: string }) => item.name === name);
+		if (!result) { throw new Error('No diagnostic available.'); }
+		const login = result.checks?.some((check: { passed: boolean; detail?: string; hint?: string }) =>
+			check.passed === false && /\b401\b|unauthorized|authentication required|mcp login/i.test([check.hint, check.detail].join(' ')));
+		return { ...server, status: login ? 'Needs auth' : result.healthy === true ? 'Connected' : 'Failed' };
+	}
+	const listed = await agentServers(id, native, cwd);
+	const match = listed?.find(item => item.name === name);
+	if (!match) { throw new Error('No status available.'); }
+	return match;
+}
+
+// Codex and Claude register marketplace repositories first. Grok and
+// Antigravity support direct installation from a plugin directory or URL.
+export async function addRepository(id: AgentId, native: NativeCommand, cwd: string, value: string, local: boolean) {
+	const source = local ? value : 'https://github.com/' + directPlugin('sources', value).name;
+	if (local && !isAbsolute(source)) { throw new Error('Invalid folder.'); }
+	if (id === 'codex' || id === 'claude') {
+		await runCli(id, native, cwd, ['plugin', 'marketplace', 'add', source], 120000);
+	} else {
+		await runCli(id, native, cwd, ['plugin', 'install', source, ...(id === 'grok' ? ['--trust'] : [])], 120000);
+	}
 }

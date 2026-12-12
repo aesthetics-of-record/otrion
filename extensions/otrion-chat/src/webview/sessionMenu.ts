@@ -203,10 +203,12 @@ function createSessionTools() {
 		}
 		function manage(entry?: InstalledEntry) {
 			close(true);
-			post({ type: 'openPlugins', name: entry?.name });
+			post({ type: 'openPlugins', name: entry?.name, kind: entry?.kind });
 		}
 		function serverStatus(server: MenuServer) {
-			return server.status ?? (server.enabled ? 'Enabled' : 'Disabled');
+			if (server.enabled === false) { return 'Disabled'; }
+			if (server.auth === 'Needs auth') { return 'Needs auth'; }
+			return server.status ?? (server.enabled ? 'Enabled' : 'Not checked');
 		}
 		function serverActions(server: MenuServer, previous: () => void) {
 			const { name, enabled, status } = server;

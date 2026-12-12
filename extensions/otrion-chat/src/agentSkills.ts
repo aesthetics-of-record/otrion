@@ -4,6 +4,7 @@ import { lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import type { AgentId } from './agentCatalog';
+import { skillDescription } from './pluginInventory';
 import type { PluginEntry } from './agentPlugins';
 
 function userSkills(id: AgentId, env: NodeJS.ProcessEnv) {
@@ -29,7 +30,7 @@ export async function standaloneSkills(id: AgentId, env: NodeJS.ProcessEnv, cwd:
 			if (!item.isDirectory() || !/^[\w][\w.-]{0,159}$/.test(item.name)) { continue; }
 			const skillFile = path.join(dir, item.name, 'SKILL.md');
 			if ((await lstat(skillFile).catch(() => undefined))?.isFile()) {
-				entries.push({ kind: 'skill', name: item.name, scope, market: '', skillFile, components: [], actions: [] });
+				entries.push({ kind: 'skill', name: item.name, scope, market: '', skillFile, description: await skillDescription(skillFile), components: [], actions: [] });
 			}
 		}
 	}

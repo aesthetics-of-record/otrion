@@ -16,6 +16,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 	let currentPage: 'general' | 'agents' | 'plugins' = 'general';
 	let focusPlugins: AgentId | undefined;
 	let pluginName: string | undefined;
+	let focusMcp = false;
 	let focusAgent: AgentId | 'agents' | undefined;
 	const installing = new Map<AgentId, number>();
 	const changingAuth = new Set<AgentId>();
@@ -193,6 +194,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const pluginsTarget = (target as { plugins?: unknown } | undefined)?.plugins;
 		focusPlugins = isAgent(pluginsTarget) ? pluginsTarget : undefined;
 		const name = (target as { name?: unknown } | undefined)?.name;
+		focusMcp = (target as { kind?: unknown } | undefined)?.kind === 'mcp';
 		pluginName = focusPlugins && typeof name === 'string' ? name.slice(0, 160) : undefined;
 		focusAgent = isAgent(target) || target === 'agents' ? target : undefined;
 		const marketplace = target === 'marketplace';
@@ -201,7 +203,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		else if (marketplace || !panel) { currentPage = 'general'; }
 		if (panel) {
 			panel.reveal();
-			if (focusPlugins) { void panel.webview.postMessage({ focusPlugins, pluginName }); }
+			if (focusPlugins) { void panel.webview.postMessage({ focusPlugins, pluginName, focusMcp }); }
 			else if (focusAgent) { void panel.webview.postMessage({ focusAgent }); }
 			else if (marketplace) { void panel.webview.postMessage({ focusMarketplace: true }); }
 			void refresh();
@@ -214,7 +216,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const plugins = new PluginManager(store, web);
 		const listener = web.onDidReceiveMessage(message => {
 			if (message?.action === 'ready') {
-				void web.postMessage({ focusAgent, focusPlugins, pluginName, gallery: vscode.workspace.getConfiguration().get('otrion.marketplace') });
+				void web.postMessage({ focusAgent, focusPlugins, pluginName, focusMcp, gallery: vscode.workspace.getConfiguration().get('otrion.marketplace') });
 				void refresh();
 			} else if (message?.action === 'plugins' && isAgent(message.id)) {
 				void plugins.handle(message.id, message);
@@ -248,7 +250,9 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			else if (isAgent(message?.id)) { void handle(message.action, message.id, message.value); }
 		});
 		panel.onDidChangeViewState(e => { if (e.webviewPanel.active) { void refresh(); } });
-		panel.onDidDispose(() => { listener.dispose(); clearTimeout(loginRefresh); panel = undefined; });
+		const saved = vscode.workspace.onDidSaveTextDocument(document => plugins.saved(document));
+		const closed = vscode.window.onDidCloseTerminal(terminal => plugins.closed(terminal));
+		panel.onDidDispose(() => { closed.dispose(); saved.dispose(); listener.dispose(); clearTimeout(loginRefresh); panel = undefined; });
 		// Inline host-local assets so the webview also works over SSH.
 		const current = panel;
 		const asset = (file: string) => readFile(context.asAbsolutePath(file), 'utf8');
@@ -341,38 +345,55 @@ ${agentIcons.join('\n')}</style>
 			<button type="button" class="auth-action" id="check-features">Refresh features</button><span id="feature-status" role="status"></span></details>
 			</div>
 			<div id="page-plugins" ${currentPage === 'plugins' ? '' : 'hidden'}>
-				<h1>Plugins</h1>
-				<div class="plugin-agents" role="group" aria-label="Agent">
-					${agentIds.map(id => `<button data-agent="${id}"><span aria-hidden="true" class="agent-icon ${id}"></span>${agents[id].name}</button>`).join('')}
-				</div>
 				<div class="plugin-catalog">
+					<h1>Plugins</h1>
 					<div class="plugin-tools">
-						<label class="plugin-search">${icon('M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4')}<input id="plugin-search" type="search" aria-label="Search plugins, skills and MCP" maxlength="160"></label>
+						<label class="plugin-search">${icon('M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4')}<input id="plugin-search" type="search" aria-label="Search" maxlength="160"></label>
 						<div class="plugin-tabs">
 							<button data-page="marketplace">Browse marketplace</button>
 							<button data-page="installed" hidden>Back to installed</button>
 						</div>
 					</div>
 					<div class="plugin-toolbar">
+						<label class="plugin-agents">
+							<span class="agent-icon" aria-hidden="true"></span>
+							<select id="plugin-agent" aria-label="Agent">${agentIds.map(id => `<option value="${id}">${agents[id].name}</option>`).join('')}</select>
+							${icon('M4 6l4 4 4-4')}
+						</label>
 						<div class="plugin-filters" role="group" aria-label="Filter installed items">
-							<button data-filter="all" aria-pressed="true">All</button>
-							<button data-filter="plugin">Plugins</button>
+							<button data-filter="plugin" aria-pressed="true">Plugins</button>
 							<button data-filter="mcp">MCP</button>
 							<button data-filter="skill">Skills</button>
 						</div>
 						<select id="plugin-source" aria-label="Marketplace source" hidden></select>
 						<button id="plugin-google" hidden>Google catalog ↗</button>
-						<button data-page="sources" hidden>Sources</button>
-						<button id="plugin-direct" hidden></button>
 						<button id="plugin-refresh" title="Refresh list" aria-label="Refresh list">${icon('M13 6a5.5 5.5 0 1 0 .2 3.5M13 2v4H9')}</button>
 					</div>
-					<template id="plugin-glyphs">${icon('M2 2h5v5H2zM9 9h5v5H9zM2 9h5v5H2zM11.5 2v5M9 4.5h5')}${icon('M5 2v4m6-4v4M2 6h12M3.5 6v1.5a4.5 4.5 0 0 0 9 0V6M8 12v2.5')}${icon('M3 2h6l4 4v8H3zM9 2v4h4M6 9h4m-4 2.5h3')}</template>
+					<div class="plugin-heading">
+						<h2 id="plugin-count"></h2>
+						<button id="plugin-add" popovertarget="plugin-add-menu" hidden>+ Add</button>
+						<div id="plugin-add-menu" class="menu" popover>
+							<button data-from="marketplace">From marketplace</button>
+							<button data-from="github">From GitHub repository</button>
+							<button data-from="local">From local repository</button>
+							<div id="plugin-marketplace-management" hidden>
+								<button data-from="sources">Manage marketplace sources</button>
+							</div>
+						</div>
+						<button id="plugin-direct" hidden></button>
+					</div>
+					<template id="plugin-glyphs">${icon('M2 2h5v5H2zM9 9h5v5H9zM2 9h5v5H2zM11.5 2v5M9 4.5h5')}${icon('M5 2v4m6-4v4M2 6h12M3.5 6v1.5a4.5 4.5 0 0 0 9 0V6M8 12v2.5')}${icon('M9.5 1.5 3 9h4.5l-1 5.5L13 7H8.5z')}</template>
 					<p id="plugin-profile" hidden>Antigravity manages plugins in the CLI profile. API key sessions use a separate profile.</p>
 					<div id="plugin-status" role="status"></div>
 					<div id="plugin-editor" hidden></div>
 					<div id="plugin-list"></div>
 					<button id="plugin-more" class="auth-action" hidden>Show more</button>
+					<div id="plugin-custom" hidden>
+						<button id="plugin-config" class="plugin-summary"><span class="plugin-glyph">${icon('M8 2.5v11M2.5 8h11')}</span><span class="plugin-identity">New MCP server<small></small></span>${icon('M4 12l8-8M4 4h8v8')}</button>
+						<button id="plugin-url">Add by URL</button>
+					</div>
 				</div>
+				<section class="plugin-detail" hidden></section>
 			</div></main><script nonce="${nonce}">${pluginScript}\n${script}</script></body></html>`;
 	}), { dispose: () => { clearTimeout(loginRefresh); loginTerminals.clear(); panel?.dispose(); } });
 }
