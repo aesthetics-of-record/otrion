@@ -149,11 +149,17 @@ In the composer’s **+** menu, **Workspace** lists the session’s primary dire
 
 ### Agent plugins
 
-Open **Otrion Settings → Plugins** or choose **+ → Plugins → Manage plugins** in chat. Select an enabled agent in a trusted workspace. **All** groups installed plugins, standalone MCP servers and skills. **MCP** and **Skills** also list individual components supplied by plugins. Use **View plugin** to manage their owner. Items requiring attention appear first. **New skill** creates a new user skill in the selected agent’s profile and opens its `SKILL.md`. Existing user and project skills can be opened in the editor. Shared skill directories are labeled separately.
+Open **Otrion Settings → Plugins** or choose **+ → Plugins → Manage plugins** in chat. Select an enabled agent in a trusted workspace. Search and actions apply to the selected agent and tab.
 
-In settings, **Add MCP Server** writes a trusted HTTP(S) endpoint to the agent’s user profile for future sessions. Review the name and URL before confirming. **Remove** targets a standalone server in the user configuration. For temporary access, use **Add MCP Server** from chat instead.
+- **Plugins** lists installed plugins. Open one to see its version, source, links, MCP servers and skills when available. Select **+ Add** to browse the marketplace, enter a GitHub `owner/repository` or choose a local folder. Codex and Claude Code add a marketplace source first. Select a plugin from that source to install it. Grok Build and Antigravity install a plugin directly. Only install repositories you trust.
+- **MCP** lists standalone and plugin servers. Expand a server for connection details and available actions. Codex can report saved credentials before connecting. **Check connection** queries the Codex app server for authentication and tools, runs Grok diagnostics or refreshes Claude Code’s health checks. A check may start a local server. **Sign in** opens the selected CLI in a terminal. Antigravity handles authentication in its interactive **/plugin** or **/mcp** menu.
+- **Skills** lists plugin, user and project skills. Select a skill to open its `SKILL.md` when available. **New skill** creates a user skill in the selected profile. Shared skill directories are labeled separately.
 
-**Browse marketplace** searches the provider’s catalog. The source selector filters the catalog before pagination. **Install by ID** accepts `name@marketplace` directly. **Sources** manages marketplace repositories by GitHub `owner/repository`. Changes use the selected CLI on the current host and can affect other clients. Review the target before confirming and start a new connection to pick up changes.
+**New MCP server** opens the agent’s user configuration beside settings. Save the file to reload the list. Existing files are preserved. On a default profile Codex uses `~/.codex/config.toml`, Grok uses `~/.grok/config.toml`, Claude Code uses the top-level `mcpServers` in `~/.claude.json`, and Antigravity uses `~/.gemini/config/mcp_config.json`. Profile overrides apply on the agent host. The editor can show unrelated private configuration. Avoid sharing its contents.
+
+**Add by URL** writes a trusted HTTP(S) endpoint to the active CLI profile for future sessions. Review the name and URL before confirming. **Remove** targets a standalone server in the user configuration. For temporary access, use **Add MCP Server** from chat.
+
+**Browse marketplace** searches the provider’s catalog. The source selector filters the catalog before pagination. **Install by ID** accepts `name@marketplace` directly. Use **Plugins → + Add → Manage marketplace sources** to add, update or remove marketplace repositories on Codex, Claude Code and Grok Build. Changes use the selected CLI on the current host and can affect other clients. Review the target before confirming and start a new connection to pick up changes.
 
 | Agent | Plugin management |
 |---|---|

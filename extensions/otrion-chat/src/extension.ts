@@ -473,7 +473,7 @@ export function activate(context: vscode.ExtensionContext) {
 					tab.answer(message.key, message.action, message.values);
 					break;
 				case 'openPlugins':
-					void vscode.commands.executeCommand('otrion.settings.open', { plugins: records.get(current)?.agent, name: message.name });
+					void vscode.commands.executeCommand('otrion.settings.open', { plugins: records.get(current)?.agent, name: message.name, kind: message.kind });
 					break;
 				case 'sessionActions': {
 					const record = records.get(current)!;

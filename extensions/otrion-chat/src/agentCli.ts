@@ -42,6 +42,18 @@ export interface AgentServer {
 	status?: 'Connected' | 'Pending approval' | 'Needs auth' | 'Failed' | 'Disabled' | 'Not checked' | 'Pending' | 'Detected';
 	source?: string;
 	plugin?: string;
+	auth?: 'OAuth' | 'Token' | 'Needs auth' | 'Unknown' | 'Unsupported';
+	tools?: string[];
+}
+
+export function mcpAuth(value: unknown): AgentServer['auth'] {
+	switch (value) {
+		case 'o_auth': case 'oAuth': case 'oauth': return 'OAuth';
+		case 'bearer_token': case 'bearerToken': return 'Token';
+		case 'not_logged_in': case 'notLoggedIn': return 'Needs auth';
+		case 'unsupported': return 'Unsupported';
+		default: return value === undefined ? undefined : 'Unknown';
+	}
 }
 
 // Only return display names and fixed status labels. CLI output can contain credentials, URLs and command arguments.
@@ -50,7 +62,7 @@ export function parseAgentServers(id: AgentId, text: string): AgentServer[] | un
 		const records: unknown = JSON.parse(text);
 		if (!Array.isArray(records)) { return; }
 		return records.flatMap(entry => typeof entry?.name === 'string' && typeof entry.enabled === 'boolean'
-			? [{ name: entry.name, enabled: entry.enabled, ...(id === 'grok' && entry.scope === 'project' ? { source: 'Project' } : {}) }] : []);
+			? [{ name: entry.name, enabled: entry.enabled, ...(entry.auth_status !== undefined ? { auth: mcpAuth(entry.auth_status) } : {}), ...(id === 'grok' && entry.scope === 'project' ? { source: 'Project' } : {}) }] : []);
 	}
 	if (/^No MCP servers (configured|found)/im.test(text)) { return []; }
 	const servers: AgentServer[] = [];
@@ -64,7 +76,7 @@ export function parseAgentServers(id: AgentId, text: string): AgentServer[] | un
 		if (!match) { continue; }
 		const summary = match[2];
 		const status = /pending approval/i.test(summary) ? 'Pending approval' : /disabled/i.test(summary) ? 'Disabled'
-			: /auth|login/i.test(summary) ? 'Needs auth' : /failed|error/i.test(summary) ? 'Failed'
+			: /needs? (?:auth|login)|authentication required|not logged in|unauthorized/i.test(summary) ? 'Needs auth' : /failed|error/i.test(summary) ? 'Failed'
 			: /\bconnected\b/i.test(summary) ? 'Connected' : /pending/i.test(summary) ? 'Pending' : 'Not checked';
 		const plugin = /^plugin:([\w.-]+):/.exec(match[1])?.[1];
 		servers.push({ name: match[1], status, plugin });

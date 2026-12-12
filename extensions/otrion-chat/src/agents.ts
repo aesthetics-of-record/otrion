@@ -216,7 +216,8 @@ export class AgentStore {
 		const env = { ...process.env, ...launch.env };
 		const key = (await this.authChoice(id)).mode === 'key';
 		if (key && id === 'grok') { env.GROK_HOME = path.join(this.root, 'grok-api-key'); }
-		return { command: launch.command, args: launch.baseArgs, env, key };
+		const terminalEnv = id === 'grok' ? { ...launch.env, GROK_HOME: env.GROK_HOME } : launch.env;
+		return { command: launch.command, args: launch.baseArgs, env, terminalEnv, key };
 	}
 
 	async sessionCommand(id: AgentId, launch: Command & { env?: NodeJS.ProcessEnv }) {

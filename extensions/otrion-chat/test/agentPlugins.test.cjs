@@ -9,11 +9,74 @@ const { registerHooks } = require('node:module');
 
 const out = path.join(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'), 'out');
 const { addServer, agentServers, parseAgentServers, toggleServer } = require(path.join(out, 'agentCli.js'));
-const { directPlugin, combineInstalled, parsePlugins, listPlugins, changePlugin } = require(path.join(out, 'agentPlugins.js'));
+const { addRepository, checkServer, directPlugin, combineInstalled, parsePlugins, listPlugins, changePlugin } = require(path.join(out, 'agentPlugins.js'));
 
 function fixture(script) {
 	return { command: process.execPath, args: ['-e', script, '--'], env: process.env };
 }
+
+test('MCP config opens only the active profile and preserves existing user and project data', async () => {
+	const { ensureMcpConfig, mcpConfigOffset } = require(path.join(out, 'mcpConfig.js'));
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-mcp-'));
+	const env = { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, 'codex'), GROK_HOME: path.join(home, 'grok-key'), CLAUDE_CONFIG_DIR: path.join(home, 'claude') };
+	try {
+		for (const [id, relative] of Object.entries({ grok: 'grok-key/config.toml', codex: 'codex/config.toml', claude: 'claude/.claude.json', antigravity: '.gemini/config/mcp_config.json' })) {
+			const file = await ensureMcpConfig(id, env);
+			assert.equal(file, path.join(home, relative));
+			const content = await fs.readFile(file, 'utf8');
+			if (file.endsWith('.json')) { assert.deepEqual(JSON.parse(content), { mcpServers: {} }); }
+			else { assert.match(content, /^# \[mcp_servers\.example\]/); }
+			await fs.writeFile(file, 'preserve');
+			assert.equal(await ensureMcpConfig(id, env), file);
+			assert.equal(await fs.readFile(file, 'utf8'), 'preserve');
+		}
+		assert.equal(await ensureMcpConfig('claude', { HOME: home, USERPROFILE: home }), path.join(home, '.claude.json'));
+		assert.equal(await fs.stat(path.join(home, '.mcp.json')).catch(e => e.code), 'ENOENT');
+		await assert.rejects(ensureMcpConfig('codex', { CODEX_HOME: 'relative' }));
+		const json = JSON.stringify({ projects: { dir: { mcpServers: {}, text: '}"' } }, mcpServers: { own: {} } });
+		assert.equal(json.slice(mcpConfigOffset('.claude.json', json)), '"own":{}}}');
+		assert.equal(mcpConfigOffset('.claude.json', '{"project":{"mcpServers":{}}}'), 1);
+		assert.equal(mcpConfigOffset('config.toml', '# note\n[mcp_servers.test]'), 7);
+	} finally { await fs.rm(home, { recursive: true, force: true }); }
+});
+
+test('Connection checks distinguish saved credentials from a live handshake and redact details', async () => {
+	const entries = ['not_logged_in', 'o_auth', 'bearer_token', 'unsupported', 'SECRET'].map(auth_status => ({ name: 'demo', enabled: true, auth_status }));
+	const listed = parseAgentServers('codex', JSON.stringify(entries));
+	assert.deepEqual(listed.map(s => s.auth), ['Needs auth', 'OAuth', 'Token', 'Unsupported', 'Unknown']);
+	assert.ok(listed.every(s => !s.status));
+	const cli = fixture(`
+		require('node:assert/strict').deepEqual(process.argv.slice(1), ['cli', 'app-server']);
+		require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+			const { method, id, params } = JSON.parse(line);
+			if (method === 'initialized') { return; }
+			if (method === 'initialize') { console.log(JSON.stringify({ id, result: {} })); return; }
+			if (method !== 'mcpServerStatus/list' || params.serverName !== 'demo') { process.exit(1); }
+			const data = [{ name: 'other', authStatus: 'notLoggedIn' }, { name: 'demo', authStatus: 'oAuth', tools: { speak: { description: 'SECRET' }, 'https://SECRET': {} } }];
+			console.log(JSON.stringify({ id, result: { data } }));
+		});`);
+	const checked = await checkServer('codex', cli, process.cwd(), listed[1], 'test');
+	assert.deepEqual(checked, { name: 'demo', enabled: true, status: 'Connected', auth: 'OAuth', tools: ['speak'] });
+	const doctor = fixture('console.log(JSON.stringify({servers:[{name:"demo",healthy:false,checks:[{passed:false,detail:"HTTP 401 SECRET"}]}]})); process.exitCode=1;');
+	const result = await checkServer('grok', doctor, process.cwd(), { name: 'demo' }, 'test');
+	assert.deepEqual(result, { name: 'demo', status: 'Needs auth' });
+});
+
+test('GitHub and local repositories use each agent’s native source or install command', async () => {
+	const cwd = process.cwd();
+	for (const [id, args] of Object.entries({
+		codex: ['cli', 'plugin', 'marketplace', 'add', 'https://github.com/owner/repo'],
+		claude: ['--cli', 'plugin', 'marketplace', 'add', cwd],
+		grok: ['plugin', 'install', 'https://github.com/owner/repo', '--trust'],
+		antigravity: ['plugin', 'install', cwd],
+	})) {
+		const local = args.includes(cwd);
+		const cli = fixture('require("node:assert/strict").deepEqual(process.argv.slice(1),' + JSON.stringify(args) + ')');
+		await addRepository(id, cli, cwd, local ? cwd : 'owner/repo', local);
+	}
+	await assert.rejects(addRepository('grok', fixture(''), cwd, '../repo', false));
+	await assert.rejects(addRepository('claude', fixture(''), cwd, '--scope', true));
+});
 
 test('MCP lists expose names and status without credentials or command lines', async () => {
 	const claude = parseAgentServers('claude', [
@@ -134,13 +197,24 @@ test('Plugin inventory and marketplace entries keep provider scope and filter un
 		await fs.mkdir(path.join(dir, '.codex-plugin'));
 		await fs.mkdir(path.join(dir, 'skills', 'group', 'notes'), { recursive: true });
 		await fs.mkdir(path.join(dir, 'extra', 'skills', 'search'), { recursive: true });
-		await fs.writeFile(path.join(dir, 'skills', 'group', 'notes', 'SKILL.md'), '');
+		await fs.writeFile(path.join(dir, 'skills', 'group', 'notes', 'SKILL.md'), '---\ndescription: >\n  Write\n  notes\n---\nSECRET');
+		await fs.writeFile(path.join(dir, '.codex-plugin', 'plugin.json'), JSON.stringify({
+			author: { name: 'Example' }, homepage: 'https://example.org', repository: 'https://example.org/?token=SECRET',
+			interface: { displayName: 'Example Tools' }, version: '1.2.3',
+		}));
 		await fs.writeFile(path.join(dir, 'extra', 'skills', 'search', 'SKILL.md'), '');
 		await fs.writeFile(path.join(dir, '.codex-plugin', 'mcp.json'), '{"mcpServers":{"external":{"url":"SECRET"}}}');
 		const data = { installed: [{ name: 'example', marketplaceName: 'demo', enabled: true, source: { path: dir } }] };
 		const [entry] = await parsePlugins('codex', 'installed', JSON.stringify(data));
 		assert.deepEqual(entry.components, ['Skills']);
 		assert.deepEqual(entry.skills, ['notes', 'search']);
+		assert.equal(entry.author, 'Example');
+		assert.equal(entry.displayName, 'Example Tools');
+		assert.equal(entry.website, 'https://example.org/');
+		assert.equal(entry.repository, undefined);
+		assert.equal(entry.version, '1.2.3');
+		assert.deepEqual(entry.skillDescriptions, ['Write notes', undefined]);
+		assert.equal(require(path.join(out, 'pluginInventory.js')).skillFiles.get(entry)[0], path.join(dir, 'skills', 'group', 'notes', 'SKILL.md'));
 		assert.deepEqual(entry.servers, [{ name: 'external', status: 'Not checked' }]);
 		assert.doesNotMatch(JSON.stringify(entry), /SECRET|otrion-test-inventory/);
 	} finally { await fs.rm(dir, { recursive: true, force: true }); }
@@ -150,19 +224,54 @@ test('Plugin actions require workspace trust, a current catalog, and explicit co
 	const hooks = registerHooks({
 		resolve: (s, context, next) => s === 'vscode' ? { url: 'test-plugins:vscode', shortCircuit: true } : next(s, context),
 		load: (url, context, next) => url === 'test-plugins:vscode' ? { format: 'module', shortCircuit: true,
-			source: 'export const workspace = globalThis.otrionPluginWorkspace, env = {};' } : next(url, context),
+			source: 'export const { workspace, window, Uri, ViewColumn, Range, env } = globalThis.otrionPluginAPI;' } : next(url, context),
 	});
-	globalThis.otrionPluginWorkspace = { isTrusted: true, getConfiguration: () => ({ get: () => ['antigravity'] }) };
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-plugin-host-'));
+	let shown, terminal;
+	const workspace = {
+		isTrusted: true, getConfiguration: () => ({ get: () => ['antigravity'] }),
+		openTextDocument: async uri => ({ uri, getText: () => '{"mcpServers":{"private":"SECRET"}}', positionAt: index => index })
+	};
+	globalThis.otrionPluginAPI = {
+		workspace, Uri: { file: file => file }, ViewColumn: { Beside: 2 }, env: {},
+		Range: class Range { constructor(start, end) { this.start = start; this.end = end; } },
+		window: {
+			showTextDocument: (document, options) => { shown = { document, options }; },
+			createTerminal: options => terminal = { options, show() {} }
+		}
+	};
 	try {
 		const { PluginManager } = require(path.join(out, 'pluginManager.js'));
 		const cli = fixture('if(process.argv[1]==="mcp") console.log("No MCP servers configured."); else if(process.argv[2]==="list") console.log(JSON.stringify(Array.from({length:45},(_,i)=>({name:"item"+i,enabled:true,mcpServers:["server"+i]})))); else require("node:assert/strict").deepEqual(process.argv.slice(1),["plugin","disable","item1"])');
-		cli.env = { ...process.env, HOME: path.join(out, 'empty-profile') };
-		let last;
-		const manager = new PluginManager({ pluginCommand: async () => cli }, { postMessage: data => { last = data.plugins; } });
+		cli.env = { ...process.env, HOME: home, USERPROFILE: home };
+		let last, refresh;
+		const manager = new PluginManager({ pluginCommand: async () => cli }, { postMessage: data => { last = data.plugins; refresh = data.refreshPlugins; } });
 		const send = value => manager.handle('antigravity', { request: 'test', page: 'installed', ...value });
 		await send({});
 		assert.equal(last.entries.length, 40);
 		const key = last.key;
+		await send({ key, operation: 'openConfig', confirmed: false });
+		assert.ok(last.error);
+		assert.equal(shown, undefined);
+		await send({ key, operation: 'openConfig', confirmed: true });
+		assert.ok(last.done);
+		assert.doesNotMatch(JSON.stringify(last), /SECRET/);
+		assert.equal(shown.document.uri, path.join(home, '.gemini', 'config', 'mcp_config.json'));
+		assert.equal(shown.options.viewColumn, 2);
+		assert.equal(shown.options.selection.start, '{"mcpServers":{'.length);
+		manager.saved({ uri: 'unrelated' });
+		assert.equal(refresh, undefined);
+		manager.saved(shown.document);
+		assert.equal(refresh, 'antigravity');
+		await send({ key, operation: 'signIn', confirmed: true, index: 0, childIndex: 1 });
+		assert.ok(last.error);
+		assert.equal(terminal, undefined);
+		await send({ key, operation: 'signIn', confirmed: true, index: 0, childIndex: 0 });
+		assert.ok(last.done);
+		assert.match(last.note, /\/plugin/);
+		assert.deepEqual(terminal.options.shellArgs, cli.args);
+		manager.closed(terminal);
+		assert.equal(refresh, 'antigravity');
 		await send({ key, offset: 40 });
 		assert.equal(last.entries.length, 5);
 		await send({ key, query: 'item12' });
@@ -170,6 +279,8 @@ test('Plugin actions require workspace trust, a current catalog, and explicit co
 		await send({ key, filter: 'mcp', query: 'server12' });
 		assert.equal(last.count, 1);
 		assert.equal(last.entries[0].owner, 'item12');
+		assert.equal(last.entries[0].childIndex, 0);
+		assert.equal(last.entries[0].index, 12);
 		assert.deepEqual(last.entries[0].actions, []);
 		await send({ key, filter: 'mcp', offset: 40 });
 		assert.equal(last.entries.length, 5);
@@ -184,12 +295,13 @@ test('Plugin actions require workspace trust, a current catalog, and explicit co
 		assert.ok(last.changed);
 		await send(change);
 		assert.ok(last.error);
-		globalThis.otrionPluginWorkspace.isTrusted = false;
+		workspace.isTrusted = false;
 		await send({});
 		assert.ok(last.setup);
 	} finally {
 		hooks.deregister();
-		delete globalThis.otrionPluginWorkspace;
+		delete globalThis.otrionPluginAPI;
+		await fs.rm(home, { recursive: true, force: true });
 	}
 });
 
