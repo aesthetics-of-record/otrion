@@ -6,6 +6,7 @@ interface AgentProfile {
 	description: string;
 	website: string;
 	npm?: { package: string; version: string; entry: string };
+	cli?: { package: string; version: string; variable: string };
 	args?: string[];
 	env?: Record<string, string>;
 	loginArgs?: string[];
@@ -28,12 +29,14 @@ const catalog = {
 	},
 	claude: {
 		name: 'Claude Code', binary: 'claude-agent-acp',
+		cli: { package: '@anthropic-ai/claude-code', version: '2.1.341', variable: 'CLAUDE_CODE_EXECUTABLE' },
 		description: 'Anthropic’s coding agent for Claude.',
 		website: 'https://github.com/agentclientprotocol/claude-agent-acp',
 		npm: { package: '@agentclientprotocol/claude-agent-acp', version: '0.108.0', entry: 'dist/index.js' },
 	},
 	codex: {
 		name: 'Codex', binary: 'codex-acp',
+		cli: { package: '@openai/codex', version: '0.176.1', variable: 'CODEX_PATH' },
 		description: 'OpenAI’s coding agent for your workspace.',
 		website: 'https://github.com/agentclientprotocol/codex-acp',
 		npm: { package: '@agentclientprotocol/codex-acp', version: '2.7.0', entry: 'dist/index.js' },

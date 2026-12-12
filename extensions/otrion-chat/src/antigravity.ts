@@ -34,9 +34,14 @@ export async function installAntigravity(staging: string, download: typeof fetch
 	const artifact = artifacts[target];
 	if (!artifact) { throw new Error('Antigravity is unavailable for ' + target + '.'); }
 	const [file, sha512] = artifact;
-	const payload = await downloadVerified('Antigravity', staging, update?.url ?? release + file, 'sha512', update?.digest ?? sha512, { download, onDownload });
+	const payload = await downloadVerified('Antigravity', staging, update?.url ?? release + file, update?.algorithm ?? 'sha512', update?.digest ?? sha512, { download, onDownload });
 	if (process.platform === 'win32') {
-		await rename(payload, path.join(staging, 'agy.exe'));
+		const entry = path.join(staging, 'agy.exe');
+		if (update?.url.endsWith('.zip')) {
+			await promisify(execFile)('tar', ['-xf', payload, '-C', staging, 'antigravity.exe']);
+			await rename(path.join(staging, 'antigravity.exe'), entry);
+			await unlink(payload);
+		} else { await rename(payload, entry); }
 	} else {
 		await promisify(execFile)('tar', ['-xzf', payload, '-C', staging, 'antigravity']);
 		const entry = path.join(staging, 'agy');

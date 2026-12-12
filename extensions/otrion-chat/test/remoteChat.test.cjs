@@ -27,6 +27,39 @@ test('Managed versions retain prior installations and skip Grok Build releases b
 	assert.equal(isNewer({ version: '2.0.10' }, { version: '2.0.9' }), true);
 });
 
+test('Version selection separates npm feeds and verifies exact native builds', async () => {
+	const { components, latestRelease, publishedVersions, exactRelease } = require(path.join(extension, 'out', 'agentUpdates.js'));
+	const { agents } = require(path.join(extension, 'out', 'agentCatalog.js'));
+	for (const id of ['codex', 'claude']) {
+		assert.deepEqual(components(id), ['cli', 'adapter']);
+		for (const part of components(id)) {
+			const name = agents[id][part === 'cli' ? 'cli' : 'npm'].package;
+			const registry = 'https://registry.npmjs.org/' + encodeURIComponent(name);
+			const feed = async url => {
+				if (url === registry + '/latest') { return Response.json({ name, version: '1.2.10' }); }
+				assert.equal(url, registry);
+				return Response.json({ versions: { '1.2.9': {}, '1.2.10': {}, '1.2.11-beta': {}, '../bad': {} } });
+			};
+			assert.deepEqual(await latestRelease(id, feed, part), { version: '1.2.10' });
+			assert.deepEqual(await publishedVersions(id, part, feed), ['1.2.10', '1.2.9']);
+		}
+	}
+	for (const id of ['antigravity', 'grok']) {
+		assert.deepEqual(components(id), ['cli']);
+		await assert.rejects(exactRelease(id, 'adapter', '2.0.1'), /stable version/);
+		await assert.rejects(exactRelease(id, 'cli', 'https://example.org/2.0.1'), /stable version/);
+	}
+	const digest = 'a'.repeat(64);
+	const os = windows ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux';
+	const musl = os === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+	const name = 'agy_cli_' + os + '_' + process.arch + (musl ? '_musl' : '') + (windows ? '.zip' : '.tar.gz');
+	const url = 'https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.27/' + name;
+	const feed = async () => Response.json({ tag_name: '1.5.27', assets: [{ name, digest: 'sha256:' + digest, browser_download_url: url }] });
+	const agy = await exactRelease('antigravity', 'cli', '1.5.27', feed);
+	assert.deepEqual(agy.archive, { url, digest, algorithm: 'sha256' });
+	await assert.rejects(exactRelease('antigravity', 'cli', '1.5.28', feed), /No verified build/);
+});
+
 test('Replayed user messages keep mentioned files as parts', () => {
 	const { applyTranscriptUpdate } = require(path.join(extension, 'out', 'transcript.js'));
 	const rows = [];
@@ -104,6 +137,9 @@ test('Grok Build installs the unified build after checking its decompressed dige
 			if (name.endsWith('.sha256')) { return new Response(digest + '  ' + name.slice(0, -'.sha256'.length) + '\n'); }
 			return new Response(gzipSync(binary));
 		};
+		const { exactRelease } = require(path.join(extension, 'out', 'agentUpdates.js'));
+		const exact = await exactRelease('grok', 'cli', '2.0.12', feed);
+		assert.ok(exact.archive.url.includes('agent-host-2.0.12-'));
 		const release = await latestGrokRelease(feed);
 		assert.equal(release.version, '2.0.16');
 		assert.match(release.archive.url, /^https:\/\/storage\.googleapis\.com\/grok-build-public-artifacts\/cli\/unified\/agent-host-2\.0\.16-[a-z]+-[a-z0-9_]+(\.exe)?\.gz$/);
@@ -117,6 +153,192 @@ test('Grok Build installs the unified build after checking its decompressed dige
 		await assert.rejects(installGrok(tampered, async () => new Response(gzipSync(Buffer.from('tampered')))), /SHA-256/);
 		assert.deepEqual(await fs.readdir(tampered), ['download']);
 	} finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('Approval decisions are scoped, one-use and never approve a missing or forged option', () => {
+	const { AgentRequests } = require(path.join(extension, 'out', 'agentRequests.js'));
+	const replies = [];
+	const receipts = [];
+	const queue = new AgentRequests(response => replies.push(response), receipt => { if (receipt) { receipts.push(receipt); } });
+	const params = { sessionId: 'root', toolCall: { title: 'Run', rawInput: { command: 'ls' } },
+		options: [{ name: 'Run', optionId: 'yes', kind: 'allow_once' }, { name: 'No', optionId: 'no', kind: 'reject_once' }] };
+	queue.add(1, true, params, false);
+	queue.add(2, true, params, true);
+	queue.add(3, true, params, true);
+	queue.add(4, true, params, true);
+	const key = queue.current.key;
+	assert.match(queue.current.detail, /ls/);
+	queue.answer(key, 'select', 'no');
+	queue.answer(key, 'select', 'yes');
+	queue.answer(queue.current.key, 'select', 'forged');
+	queue.cancel();
+	assert.deepEqual(receipts, ['Denied', 'Cancelled']);
+	assert.deepEqual(replies.map(r => r.result.outcome), [
+		{ outcome: 'cancelled' }, { outcome: 'selected', optionId: 'no' }, { outcome: 'cancelled' }, { outcome: 'cancelled' }
+	]);
+});
+
+test('A withdrawn question cannot answer a later request with the same RPC id', () => {
+	const { AgentRequests } = require(path.join(extension, 'out', 'agentRequests.js'));
+	const replies = [];
+	const requests = new AgentRequests(response => replies.push(response), () => {});
+	const form = { mode: 'form', message: 'Continue?', sessionId: 'child', requestedSchema: { properties: {} } };
+	requests.add('old', false, form, true);
+	const stale = requests.current.key;
+	requests.cancel({ id: 'old' });
+	requests.add('old', false, form, true);
+	requests.answer(stale, 'accept', []);
+	assert.ok(requests.current);
+	requests.cancel({ sessionId: 'unrelated' });
+	assert.ok(requests.current);
+	requests.answer(requests.current.key, 'decline');
+	assert.deepEqual(replies.map(reply => reply.result.action), ['cancel', 'decline']);
+});
+
+test('Form replies preserve typed and optional fields and validate each selection', () => {
+	const { AgentRequests } = require(path.join(extension, 'out', 'agentRequests.js'));
+	const replies = [];
+	const queue = new AgentRequests(response => replies.push(response), () => {});
+	const form = { mode: 'form', message: 'Deploy?', requestedSchema: {
+		required: ['zone', 'roles', 'enabled', 'count'], properties: {
+			zone: { type: 'string', oneOf: [{ const: 'a', title: 'Zone A' }] },
+			roles: { type: 'array', items: { enum: ['web', 'test'] }, minItems: 1 },
+			enabled: { type: 'boolean' }, count: { type: 'integer', minimum: 1 }, optional: { type: 'string' }
+		}
+	} };
+	queue.add('q', false, form, true);
+	const key = queue.current.key;
+	queue.answer(key, 'accept', ['invalid', ['web'], false, 1]);
+	queue.answer(key, 'accept', ['a', [], false, 1]);
+	queue.answer(key, 'accept', ['a', ['web'], false, 0]);
+	assert.equal(replies.length, 0);
+	queue.answer(key, 'accept', ['a', ['web'], false, 2, null]);
+	assert.deepEqual(replies[0], { id: 'q', result: { action: 'accept', content: { zone: 'a', roles: ['web'], enabled: false, count: 2 } } });
+	queue.add(2, false, { ...form, mode: 'url' }, true);
+	assert.deepEqual(replies[1].result, { action: 'cancel' });
+});
+
+test('ACP negotiates resources, multiplexes child sessions and releases a fork for another tab', { timeout: 10000 }, async () => {
+	const { AcpClient } = require(path.join(extension, 'out', 'acp.js'));
+	const { applyTranscriptUpdate } = require(path.join(extension, 'out', 'transcript.js'));
+	const fixture = `
+		const assert = require('node:assert/strict');
+		const emit = message => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }));
+		const update = (sessionId, update) => emit({ method: 'session/update', params: { sessionId, update } });
+		let pending;
+		require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+			const { id, method, params, result } = JSON.parse(line);
+			const done = result => emit({ id, result });
+			if (method === 'initialize') {
+				assert.deepEqual(params.clientCapabilities.subagents, {});
+				assert.deepEqual(params.clientCapabilities.elicitation, { form: {} });
+				return done({ protocolVersion: 1, agentCapabilities: {
+					loadSession: true, mcpCapabilities: { http: true },
+					sessionCapabilities: { close: {}, title: {}, fork: {}, delete: {}, additionalDirectories: {} }
+				} });
+			}
+			if (method === 'session/load' || method === 'session/fork') {
+				assert.deepEqual(params.additionalDirectories, [process.cwd()]);
+				assert.equal(params.mcpServers[0].name, 'docs');
+				assert.equal(params.sessionId, 'root');
+				if (method === 'session/fork') return done({ sessionId: 'copy' });
+				update('root', { sessionUpdate: 'subagent_update', sessionId: 'child', title: 'Reader', state: { state: 'running' } });
+				update('child', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'child reply' } });
+				update('unrelated', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wrong session' } });
+				update('root', { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'idle', stopReason: 'end_turn' } });
+				return done({});
+			}
+			if (method === 'session/prompt') {
+				pending = id;
+				return emit({ id: 'permission', method: 'session/request_permission', params: { sessionId: 'child',
+					toolCall: { title: 'Read' }, options: [{ optionId: 'ok', kind: 'allow_once', name: 'Read once' }] } });
+			}
+			if (id === 'permission') {
+				assert.deepEqual(result.outcome, { outcome: 'selected', optionId: 'ok' });
+				return emit({ id: pending, result: { stopReason: 'end_turn' } });
+			}
+			if (method === 'session/set_title') assert.equal(params.title, 'Changed');
+			else if (method === 'session/close') assert.equal(params.sessionId, 'copy');
+			else assert.equal(method, 'session/delete');
+			done({});
+		});
+	`;
+	const rows = [];
+	const client = new AcpClient('claude', process.execPath, ['-e', fixture], process.cwd(), process.env,
+		update => applyTranscriptUpdate(rows, 'Claude', update), undefined, () => {
+			const item = client.requests.current;
+			if (item) { assert.equal(item.child, 'Reader'); client.requests.answer(item.key, 'select', 'ok'); }
+		});
+	try {
+		await client.initialize(process.cwd(), 'test', 'root', {
+			additionalDirectories: [process.cwd()], mcpServers: [{ type: 'http', name: 'docs', url: 'https://example.org/mcp', headers: [] }]
+		});
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].status, 'completed');
+		assert.equal(rows[0].conversation[0].text, 'child reply');
+		assert.equal((await client.prompt([])).stopReason, 'end_turn');
+		await client.manage('title', process.cwd(), 'Changed');
+		assert.equal(await client.manage('fork', process.cwd()), 'copy');
+		await client.manage('delete', process.cwd());
+	} finally { client.dispose(); }
+});
+
+test('Native cleanup requires an exact UUID and explicit consent, local aliases leave the agent alone', async () => {
+	const hooks = registerHooks({
+		resolve: (name, context, next) => name === 'vscode' ? { url: 'mock:decisions', shortCircuit: true } : next(name, context),
+		load: (url, context, next) => url === 'mock:decisions' ? { shortCircuit: true, format: 'module',
+			source: 'export const workspace = { getConfiguration: () => ({ get: () => ({ demo: {command: process.execPath}, invalid: {command: \"relative\"} }) }) }, window = {}, l10n = { t: text => text };' } : next(url, context)
+	});
+	try {
+		const { nativeDeleteArgs, sessionMenuModel, sessionActions, resolveResources } = require(path.join(extension, 'out', 'sessionActions.js'));
+		const id = '01234567-1234-4567-aaaa-222222222222';
+		for (const bad of ['--all', '*', '', 'deadbeef', '../' + id]) { assert.equal(nativeDeleteArgs('antigravity', bad), undefined); }
+		assert.deepEqual(nativeDeleteArgs('antigravity', id), ['conversations', 'clean', '--yes', id]);
+		assert.deepEqual(nativeDeleteArgs('grok', id), ['sessions', 'delete', id]);
+		assert.deepEqual(resolveResources({ mcpServers: [{ name: 'demo' }, { name: 'invalid' }, { name: 'bad', url: 'https://example.com/?token=s' }] }).mcpServers,
+			[{ name: 'demo', command: process.execPath, args: [], env: [] }]);
+		const record = { agent: 'grok', remoteId: id, cwd: process.cwd(), messages: [] };
+		const client = { features: { http: true } };
+		const native = { env: {} };
+		const run = item => sessionActions(record, client, native, () => true, () => true, item);
+		const { agentServers } = require(path.join(extension, 'out', 'agentCli.js'));
+		const list = output => agentServers('codex', {
+			command: process.execPath, env: process.env, args: ['-e', `
+				require('node:assert/strict').deepEqual(process.argv.slice(1), ['cli', 'mcp', 'list', '--json']);
+				console.log(${JSON.stringify(output)});
+			`]
+		}, record.cwd);
+		assert.deepEqual(await list(JSON.stringify([
+			{ name: 'elevenlabs', enabled: true, transport: { env: { API_KEY: 'sensitive' } } },
+			{ name: 'other', enabled: false, disabled_reason: 'private' }, { name: 'bad' }, null
+		])), [{ name: 'elevenlabs', enabled: true }, { name: 'other', enabled: false }]);
+		assert.deepEqual(await list('[]'), []);
+		assert.equal(await list('not JSON'), undefined);
+		const model = sessionMenuModel(record, client, native);
+		assert.equal(model.terminal, true);
+		assert.equal(model.remove, true);
+		assert.equal(model.syncTitle, undefined);
+		assert.equal(sessionMenuModel({ ...record, pendingFirstPrompt: true }, client, native).remove, false);
+		assert.equal(sessionMenuModel(record, client, { env: { XAI_API_KEY: 'test' } }).terminal, false);
+		assert.equal(await run({ action: 'delete' }), undefined);
+		assert.equal(await run({ action: 'fork' }), undefined);
+		assert.equal(await run({ action: 'stdio', value: 'demo' }), undefined);
+		assert.equal(await run({ action: 'stdio', value: 'invalid', confirmed: true }), undefined);
+		await assert.rejects(run({ action: 'http', value: 'invalid', url: 'https://example.org/?token=test' }));
+		assert.equal(record.resources, undefined);
+		assert.deepEqual(await run({ action: 'stdio', value: 'demo', confirmed: true }), { action: 'reconnect' });
+		assert.deepEqual(record.resources.mcpServers, [{ name: 'demo' }]);
+		assert.deepEqual(await run({ action: 'removeServer', value: 'demo' }), { action: 'reconnect' });
+		assert.deepEqual(record.resources.mcpServers, []);
+		assert.deepEqual(await run({ action: 'title', value: 'My chat' }), { action: 'title' });
+		assert.equal(record.localTitle, 'My chat');
+	} finally {
+		hooks.deregister();
+		delete require.cache[path.join(extension, 'out', 'sessionActions.js')];
+		for (const key of Object.keys(require.cache)) {
+			if (key.includes('mock:decisions')) { delete require.cache[key]; }
+		}
+	}
 });
 
 test('Settings probes use the authentication signal for each ACP agent', async () => {
@@ -271,6 +493,7 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		commands: { executeCommand: (command, uri, options) => { opened = { command, uri, ...options }; } },
 		window: {
 			createTerminal: options => { terminal = options; return { show() {} }; },
+			showOpenDialog: () => [mock.Uri.file(root)],
 		},
 	};
 	const hooks = registerHooks({
@@ -281,7 +504,7 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		},
 		load(url, context, next) {
 			return url === 'otrion-test:vscode'
-				? { format: 'module', source: 'export const { env, workspace, Uri, window, commands, Position, Range } = globalThis.__otrionTestVscode;', shortCircuit: true }
+				? { format: 'module', source: 'export const { env, workspace, Uri, window, commands, Position, Range } = globalThis.__otrionTestVscode; export const l10n = { t: text => text };', shortCircuit: true }
 				: next(url, context);
 		},
 	});
@@ -344,7 +567,7 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
 				const { id, method, params } = JSON.parse(line);
 				let result = { stopReason: 'end_turn' };
-				if (method === 'initialize') result = { protocolVersion: 1, _meta: { steering: { supported: true } }, agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } } };
+				if (method === 'initialize') result = { protocolVersion: 1, _meta: { steering: { supported: true } }, agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {} }, promptCapabilities: { image: true, embeddedContext: true } } };
 				if (method === 'session/new') {
 					assert.equal(fs.realpathSync(params.cwd), fs.realpathSync(process.cwd()));
 					result = { sessionId: 'fixture' };
@@ -363,6 +586,19 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 					values[params.configId] = params.value;
 					if (params.configId === 'model') { values.effort = 'medium'; values.fast = false; }
 					result = { configOptions: configOptions() };
+				}
+				if (method === 'session/prompt' && params.prompt[0]?.text === 'review') {
+					held = id;
+					console.log(JSON.stringify({ jsonrpc: '2.0', id: 'permission', method: 'session/request_permission', params: {
+						sessionId: 'fixture', toolCall: { kind: 'execute', title: 'Review', rawInput: { command: 'example-command' } },
+						options: [{ kind: 'allow_once', optionId: 'ok', name: 'Yes' }, { kind: 'reject_once', optionId: 'no', name: 'No' }]
+					} }));
+					return;
+				}
+				if (id === 'permission') {
+					assert.equal(JSON.parse(line).result.outcome.optionId, 'no');
+					finishHeld('end_turn');
+					return;
 				}
 				if (method === 'session/prompt' && params.prompt[0]?.text === 'hold') {
 					held = id;
@@ -415,7 +651,10 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 			mock.workspace.getConfiguration = () => ({ get: (key, fallback) => key === 'enabledAgents' ? Object.keys(agents) : key.endsWith('Allowed') || fallback });
 			let available = false;
 			const states = [];
-			const session = createSession(context, { ...runtime, launch: id => available ? runtime.launch(id) : undefined }, record, msg => states.push(msg), () => {});
+			const session = createSession(context, { ...runtime, launch: id => available ? runtime.launch(id) : undefined }, record, msg => {
+				states.push(msg);
+				if (msg.decision) { session.answer(msg.decision.key, 'select', 'no'); }
+			}, () => {});
 			try {
 				for (const [href, line, character] of [
 					[path.join(workspace, 'server.ts') + ':11', 10, 0],
@@ -446,6 +685,18 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 					parts: [{ type: 'resource_link', uri: pathToFileURL(attached).href, name: 'notes #1.md', folder: false }],
 				}]);
 				assert.equal(record.remoteId, 'fixture');
+				const changes = [];
+				const manage = async item => {
+					await session.manage('menu', item, () => true, change => changes.push(change));
+					return states.findLast(message => message.type === 'sessionActionResult');
+				};
+				const menu = await manage();
+				assert.equal(menu.model.saved, true);
+				const rename = { key: menu.key, action: 'title', value: 'Local name' };
+				assert.equal((await manage(rename)).done, true);
+				assert.equal(record.localTitle, 'Local name');
+				assert.match((await manage({ ...rename, value: 'Stale' })).error, /session changed/);
+				assert.deepEqual(changes, [{ action: 'title' }]);
 				const text = value => [{ type: 'text', text: value }];
 				const live = session.send(text('hold'));
 				await new Promise(resolve => setImmediate(resolve));
@@ -470,8 +721,25 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				assert.deepEqual(record.messages.at(-1), { role: 'You', text: 'Explain @notes #1.md (1)', parts: [
 					{ type: 'text', text: 'Explain ' }, { type: 'resource_link', uri: pathToFileURL(attached).href + '#L1', name: 'notes #1.md (1)', folder: false }
 				] });
+				await session.send(text('review'));
+				assert.equal(states.findLast(state => state.decision).decision.toolKind, 'execute');
+				assert.equal(states.at(-1).decision, undefined);
+				assert.deepEqual(record.messages.at(-1), { kind: 'decision', role: agents[agent].name, text: 'Denied' });
+				assert.ok(!JSON.stringify(record.messages).includes('example-command'));
 				// After the first full copy, the webview only receives changed rows.
 				assert.deepEqual({ rows: replayTranscript(states), diffs: states.some(state => state.transcript?.full === false) }, { rows: record.messages, diffs: true });
+				if (agent === 'codex') {
+					const { folderKey, canAddFolder } = states.at(-1);
+					assert.equal(canAddFolder, true);
+					assert.ok(folderKey);
+					assert.equal((await manage({ action: 'folder', key: folderKey, value: 'ignored' })).done, true);
+					assert.deepEqual(states.at(-1).workingFolders, [root]);
+					assert.equal(states.at(-1).cwd, workspace);
+					assert.match((await manage({ action: 'removeFolder', key: folderKey, value: root })).error, /folders changed/);
+					assert.equal((await manage({ action: 'removeFolder', key: states.at(-1).folderKey, value: root })).done, true);
+					assert.deepEqual(states.at(-1).workingFolders, []);
+					assert.equal(record.cwd, workspace);
+				}
 			} finally {
 				session.dispose();
 			}
@@ -528,11 +796,28 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		if (!windows) {
 			await store.signIn('grok');
 			assert.deepEqual(terminal.shellArgs, ['login', '--device-auth']);
+			const isolated = path.join(managed, 'grok-home');
+			const profile = process.env.GROK_HOME || path.join(os.homedir(), '.grok');
+			const plugins = await store.pluginCommand('grok');
+			const chat = await store.sessionCommand('grok', await store.launch('grok'));
+			for (const env of [terminal.env, plugins.env, chat.env]) {
+				assert.equal(env.HOME, isolated);
+				assert.equal(env.GROK_HOME, profile);
+				assert.equal(env.GROK_CLAUDE_MCPS_ENABLED, '0');
+				assert.equal(env.GROK_CURSOR_SKILLS_ENABLED, '0');
+			}
+			assert.ok((await fs.stat(isolated)).isDirectory());
+			assert.equal((await store.pluginCommand('antigravity')).env.HOME, process.env.HOME);
 			credentials.set('agent-auth.remote.ssh-remote+test.grok', JSON.stringify({ mode: 'key', key: 'fixture-grok-key' }));
 			const grokLaunch = await store.launch('grok');
 			const { env } = await store.sessionCommand('grok', grokLaunch);
 			assert.equal(env.XAI_API_KEY, 'fixture-grok-key');
 			assert.equal(env.GROK_HOME, path.join(managed, 'grok-api-key'));
+			assert.equal(env.HOME, isolated);
+			const keyPlugins = await store.pluginCommand('grok');
+			assert.equal(keyPlugins.env.GROK_HOME, env.GROK_HOME);
+			assert.equal(keyPlugins.env.HOME, isolated);
+			assert.notEqual(keyPlugins.env.XAI_API_KEY, 'fixture-grok-key');
 			assert.notEqual((await store.sessionCommand('codex', grokLaunch)).env.XAI_API_KEY, 'fixture-grok-key');
 		}
 		await testManagedInstall(root, store, agents, mock, installIssue);
@@ -573,24 +858,32 @@ async function testManagedInstall(root, store, agents, mock, installIssue) {
 	mock.env.appRoot = appRoot;
 	const npm = path.join(npmDir, 'bin', 'npm-cli.js');
 	const files = new Map();
-	for (const agent of Object.values(agents).filter(agent => agent.npm)) {
-		const pkg = path.join(root, agent.binary);
-		const entry = path.join(pkg, agent.npm.entry);
-		await fs.mkdir(path.dirname(entry), { recursive: true });
-		const name = agent.npm.package;
-		await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: agent.npm.version, bin: { [agent.binary]: agent.npm.entry },
+	async function pack(name, version, binary, entry, script) {
+		const pkg = path.join(root, binary);
+		await fs.mkdir(path.dirname(path.join(pkg, entry)), { recursive: true });
+		await fs.writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version, bin: { [binary]: entry },
 			scripts: { postinstall: 'node record-runtime.js' } }));
 		await fs.writeFile(path.join(pkg, 'record-runtime.js'), "require('node:fs').writeFileSync('install-runtime', process.execPath)");
-		const probe = agent.binary === 'codex-acp' ? `if (process.env.OTRION_TEST_UPDATE_PROBE) {
-			require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-				const { id } = JSON.parse(line);
-				console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }));
-			});
-		} else ` : '';
-		await fs.writeFile(entry, '#!/usr/bin/env node\n' + probe + 'console.log(process.execPath)');
+		await fs.writeFile(path.join(pkg, entry), '#!/usr/bin/env node\n' + script, { mode: 0o755 });
 		const { stdout } = await promisify(execFile)(process.execPath, [npm, 'pack', '--json', '--ignore-scripts', '--cache', path.join(root, 'cache')], { cwd: pkg });
 		const [{ filename, integrity }] = JSON.parse(stdout);
-		files.set(name, { version: agent.npm.version, integrity, tar: await fs.readFile(path.join(pkg, filename)) });
+		files.set(name, { version, integrity, tar: await fs.readFile(path.join(pkg, filename)) });
+	}
+	for (const [id, agent] of Object.entries(agents)) {
+		if (!agent.npm) { continue; }
+		await pack(agent.cli.package, agent.cli.version, id, id === 'codex' ? 'bin/codex.js' : 'bin/claude.exe', "console.log(require('../package.json').version)");
+		await pack(agent.npm.package, agent.npm.version, agent.binary, agent.npm.entry, `
+			const cli = process.env.${agent.cli.variable};
+			if (process.argv.length > 2) {
+				require('node:child_process').execFileSync(process.execPath, [cli], { stdio: 'inherit' });
+			} else if (process.env.OTRION_TEST_FAIL_PROTOCOL) {
+				console.log('invalid');
+			} else {
+				require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+					const { id } = JSON.parse(line);
+					console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }));
+				});
+			}`);
 	}
 	const registry = createServer((req, res) => {
 		const name = decodeURIComponent(req.url.slice(1)).replace(/\.tgz$/, '');
@@ -627,8 +920,9 @@ async function testManagedInstall(root, store, agents, mock, installIssue) {
 			const pkg = path.join(root, 'managed', id + '-' + profile.npm.version, 'node_modules', profile.npm.package);
 			assert.equal(await fs.readFile(path.join(pkg, 'install-runtime'), 'utf8'), process.execPath);
 			const { env } = await store.sessionCommand(id, launch);
-			const result = await promisify(execFile)(launch.command, launch.args, { env });
-			assert.equal(result.stdout.trim(), process.execPath);
+			assert.equal(env[profile.cli.variable], launch.cliPath);
+			assert.ok(launch.cliPath.startsWith(path.join(root, 'managed', 'cli', id + '-' + profile.cli.version)));
+			assert.deepEqual(await store.installedVersions(id, launch), { cli: profile.cli.version, adapter: profile.npm.version });
 			await store.install(id); // already installed
 		}
 		const { AgentStore } = require(path.join(extension, 'out', 'agents.js'));
@@ -637,20 +931,41 @@ async function testManagedInstall(root, store, agents, mock, installIssue) {
 		const current = path.join(managed, 'codex-' + version);
 		const old = path.join(managed, 'codex-0.0.1');
 		await fs.rename(current, old);
+		const selection = path.join(managed, 'active-codex.json');
+		const versionCLI = agents.codex.cli.version;
+		await fs.writeFile(selection, JSON.stringify({ version: '0.0.1', cli: versionCLI }));
 		const updates = new AgentStore(managed, {}, async () => ({ version }));
 		const before = await updates.launch('codex');
 		assert.deepEqual(await updates.availableUpdate('codex', before.release), { version });
 		await assert.rejects(fs.access(current), { code: 'ENOENT' });
-		await assert.rejects(updates.update('codex', version), /invalid JSON/);
-		assert.equal((await updates.launch('codex')).directory, old);
-		const originalProbe = process.env.OTRION_TEST_UPDATE_PROBE;
+		const originalProbe = process.env.OTRION_TEST_FAIL_PROTOCOL;
 		try {
-			process.env.OTRION_TEST_UPDATE_PROBE = '1';
-			await Promise.all([updates.update('codex', version), updates.update('codex', version)]);
+			process.env.OTRION_TEST_FAIL_PROTOCOL = '1';
+			await assert.rejects(updates.update('codex', version), /invalid JSON/);
+			assert.equal((await updates.launch('codex')).directory, old);
 		} finally {
-			if (originalProbe === undefined) { delete process.env.OTRION_TEST_UPDATE_PROBE; }
-			else { process.env.OTRION_TEST_UPDATE_PROBE = originalProbe; }
+			if (originalProbe === undefined) { delete process.env.OTRION_TEST_FAIL_PROTOCOL; }
+			else { process.env.OTRION_TEST_FAIL_PROTOCOL = originalProbe; }
 		}
+		await Promise.all([updates.update('codex', version), updates.update('codex', version)]);
+		assert.equal((await store.launch('codex')).cliPath, before.cliPath);
+		await store.update('codex', '0.0.1');
+		assert.equal((await updates.launch('codex')).directory, old);
+		const cli = path.join(managed, 'cli', 'codex-' + versionCLI);
+		const prior = path.join(managed, 'cli', 'codex-0.0.2');
+		await fs.cp(cli, prior, { recursive: true });
+		await assert.rejects(store.update('codex', '0.0.2', undefined, 'cli'), /could not start CLI/);
+		assert.equal((await store.launch('codex')).cliPath, before.cliPath);
+		await fs.writeFile(path.join(prior, 'node_modules', agents.codex.cli.package, 'package.json'), JSON.stringify({ version: '0.0.2' }));
+		await store.update('codex', '0.0.2', undefined, 'cli');
+		const changed = await updates.launch('codex');
+		assert.equal(changed.directory, old);
+		assert.equal(changed.cliVersion, '0.0.2');
+		await assert.rejects(store.update('codex', '../0.0.2', undefined, 'cli'), /stable version/);
+		await fs.unlink(selection);
+		assert.equal((await store.launch('codex')).cliPath, undefined);
+		await store.update('codex', versionCLI, undefined, 'cli');
+		assert.equal((await store.launch('codex')).cliPath, before.cliPath);
 		assert.equal((await store.launch('codex')).directory, current);
 		await fs.access(before.args[0]);
 	} finally {

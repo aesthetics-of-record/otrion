@@ -37,6 +37,9 @@ interface SessionMetadata {
 	optionRequest?: number;
 	connected: boolean;
 	workspace?: string;
+	workingFolders?: string[];
+	canAddFolder?: boolean;
+	folderKey?: string;
 	cwd?: string;
 }
 let metadata: SessionMetadata = { options: [], configuring: false, connected: false };
@@ -105,7 +108,7 @@ function updateMetadata(data: SessionMetadata) {
 	const commandsChanged = metadata.commands !== data.commands && JSON.stringify(metadata.commands) !== JSON.stringify(data.commands);
 	metadata = data;
 	if (commandsChanged && !suggestions.hidden && input.textContent.startsWith('/')) { suggest(); }
-	const { workspace, connected, configuring } = data;
+	const { connected, configuring } = data;
 	const options = shownOptions(data.options);
 	const changing = pendingChoices.size > 0;
 	const model = options.find(option => option.kind === 'model');
@@ -194,7 +197,7 @@ function updateMetadata(data: SessionMetadata) {
 	modeNote.textContent = configuring && !options.length ? 'Loading modes…' : !allowed || !trusted ? 'Enable the agent in a trusted workspace.'
 		: connected && !options.some(o => o.kind === 'mode') ? 'This agent exposes no session modes.' : '';
 	modeNote.hidden = !modeNote.textContent;
-	element('workspace').textContent = workspace || 'Empty workspace';
+	workspaceControls.render(data);
 }
 
 function beginConfiguration() {
@@ -203,6 +206,8 @@ function beginConfiguration() {
 }
 
 type SessionChoice = { id: string; label: string; detail?: string; cwd?: string; agent?: string; updatedAt?: string; active?: boolean };
+const sessionTools = createSessionTools();
+const workspaceControls = createWorkspaceControls();
 const sessionMenu = element('session-menu');
 const historySearch = element<HTMLInputElement>('history-search');
 let menuKind: 'new' | 'history' = 'new';
@@ -316,7 +321,7 @@ element('history-close').addEventListener('click', () => {
 });
 document.addEventListener('keydown', event => {
 	const panel = event.target instanceof Element ? event.target.closest('.popover') : null;
-	if (!panel || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { return; }
+	if (!panel || panel.id === 'session-actions' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { return; }
 	if (event.target === historySearch && (event.key === 'Home' || event.key === 'End')) { return; }
 	const items = Array.from(panel.querySelectorAll<HTMLElement>('button:enabled, summary, input:enabled')).filter(el => el.checkVisibility());
 	if (!items.length) { return; }
@@ -328,6 +333,7 @@ document.addEventListener('keydown', event => {
 });
 
 function showPanel(which?: 'model' | 'context' | 'mode') {
+	sessionTools.close();
 	hideSuggestions();
 	if (!sessionMenu.hidden && menuKind === 'history') { post({ type: 'endHistory' }); }
 	sessionMenu.hidden = true;
@@ -349,10 +355,10 @@ function openSettingsMenu(id: 'model' | 'mode') {
 modelButton.addEventListener('click', () => openSettingsMenu('model'));
 modeButton.addEventListener('click', () => openSettingsMenu('mode'));
 window.addEventListener('blur', () => {
-	if (!element('model-panel').hidden || !contextPanel.hidden) { showPanel(); }
+	if (!element('model-panel').hidden || (!contextPanel.hidden && !workspaceControls.changing)) { showPanel(); }
 });
 contextButton.addEventListener('click', event => {
-	const opening = contextPanel.hidden;
+	const opening = contextPanel.hidden && element('session-actions').hidden;
 	showPanel(opening ? 'context' : undefined);
 	// Keyboard activation reports no clicks; move focus into the menu so arrow keys work.
 	if (opening && !event.detail) { contextPanel.querySelector<HTMLButtonElement>('button:enabled')?.focus(); }
@@ -429,12 +435,24 @@ function updateComposer() {
 	modeButton.disabled = modelButton.disabled = !allowed || !trusted || connectionIssue === 'setup';
 }
 
+/** While the agent waits on the user, the status line says so instead of disappearing. */
 function renderStatus(status: string, activity?: string) {
-	const text = activity ?? status;
+	const request = element('agent-request');
+	const waiting = request.hidden ? undefined : request.dataset.kind === 'permission' ? 'Waiting for your approval' : 'Waiting for your answer';
+	const text = waiting ?? activity ?? status;
 	statusLabel.hidden = !text;
 	if (statusLabel.firstElementChild!.textContent !== text) { statusLabel.firstElementChild!.textContent = text; }
-	statusLabel.classList.toggle('working', !!activity);
+	statusLabel.classList.toggle('working', !!activity || !!waiting);
+	statusLabel.classList.toggle('waiting', !!waiting);
+	statusLabel.title = waiting ? 'Show the request' : '';
 }
+
+statusLabel.addEventListener('click', () => {
+	const request = element('agent-request');
+	if (!statusLabel.classList.contains('waiting') || request.hidden) { return; }
+	request.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+	request.querySelector<HTMLElement>('.decision-actions button, .decision-actions summary, input')?.focus({ preventScroll: true });
+});
 
 function renderSetup(status: string, location: string, activity?: string) {
 	const setup = element('setup');
@@ -713,11 +731,11 @@ function applyTranscript(tab: string, update: TranscriptUpdate | undefined) {
 		return;
 	}
 	if (update.full) {
-		while (messages.childElementCount > update.messages.length) { messages.lastElementChild!.remove(); }
+		trimTranscript(update.messages.length);
 		update.messages.forEach((message, index) => renderTranscriptRow(index, message));
 		resyncing = false;
 	} else if (update.base === transcriptVersion) {
-		while (messages.childElementCount > update.length) { messages.lastElementChild!.remove(); }
+		trimTranscript(update.length);
 		for (const { index, message } of update.rows) { renderTranscriptRow(index, message); }
 	} else {
 		// An update was missed. Ask once for a full copy and ignore updates until it arrives.
@@ -823,6 +841,10 @@ window.addEventListener('message', ({ data }) => {
 			historySettings('sidebar-settings', data.settingsTarget);
 			renderSessionChoices(true);
 		}
+	} else if (data.type === 'installedTools' && data.tabId === tabId) {
+		sessionTools.installed(data.key, data.entries, data.warning);
+	} else if (data.type === 'sessionActionResult' && data.tabId === tabId) {
+		if (!workspaceControls.result(data)) { sessionTools.result(data); }
 	} else if (data.type === 'sessionMenu') {
 		const dismiss = !sessionMenu.hidden && menuKind === data.menu && sessionMenu.classList.contains('from-home') === !!data.home;
 		showPanel();
@@ -857,8 +879,10 @@ window.addEventListener('message', ({ data }) => {
 		tabId = '';
 		loaded = false;
 		busy = false;
+		renderDecision(undefined, '');
 		renderStatus('');
-		messages.replaceChildren();
+		sessionTools.update();
+		trimTranscript(0);
 		transcriptVersion = undefined;
 		resyncing = false;
 		document.querySelector('footer')!.hidden = true;
@@ -877,15 +901,16 @@ window.addEventListener('message', ({ data }) => {
 			post({ type: 'listHistory', home: true, request: recentRequest });
 		}
 	} else if (data.type === 'state') {
-		const follow = nearEnd() || !welcome.hidden;
+		const follow = nearEnd() || !welcome.hidden || tabId !== data.tabId;
+		const newRequest = data.decision && element('agent-request').dataset.key !== data.decision.key;
 		if (tabId !== data.tabId) {
-			messages.replaceChildren();
+			trimTranscript(0);
 			transcriptVersion = undefined;
 			resyncing = false;
 		}
 		setTranscriptRoot(data.cwd ?? '');
 		applyTranscript(data.tabId, data.transcript);
-		welcome.hidden = data.rowCount > 0;
+		welcome.hidden = data.rowCount > 0 || !!data.decision;
 		busy = data.busy;
 		allowed = data.allowed;
 		trusted = data.trusted;
@@ -901,12 +926,15 @@ window.addEventListener('message', ({ data }) => {
 			renderDraft(drafts[tabId] ?? '');
 		}
 		confirmChoices(data);
+		renderDecision(data.decision, data.agentName);
 		updateMetadata(data);
+		sessionTools.update(data.selected);
 		renderQueue(data.queue ?? [], data.canSteer, data.steering, data.deliveryError ?? '');
 		connectionIssue = data.connectionIssue;
 		renderSetup(data.status, data.location, data.activity);
 		updateComposer();
-		if (follow) { thread.scrollTop = thread.scrollHeight; }
+		if (follow && newRequest) { element('agent-request').scrollIntoView({ block: 'start' }); }
+		else if (follow && !data.decision) { thread.scrollTop = thread.scrollHeight; }
 		if (focusTab === tabId) {
 			focusTab = undefined;
 			placeRange(input);
@@ -922,13 +950,13 @@ window.addEventListener('message', ({ data }) => {
 		const follow = nearEnd();
 		applyTranscript(data.tabId, data.transcript);
 		if (element('setup').hidden) { renderStatus(data.status, data.activity); }
-		if (follow) { thread.scrollTop = thread.scrollHeight; }
+		if (follow && element('agent-request').hidden) { thread.scrollTop = thread.scrollHeight; }
 	}
 });
 
 element('retry-connection').addEventListener('click', () => post({ type: 'options' }));
 element('configure').addEventListener('click', () => post({ type: trusted ? 'settings' : 'trust' }));
-document.querySelector('form')!.addEventListener('submit', event => {
+document.querySelector('footer > form')!.addEventListener('submit', event => {
 	event.preventDefault();
 	if (send.disabled) { return; }
 	showPanel();

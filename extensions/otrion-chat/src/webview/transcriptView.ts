@@ -87,12 +87,13 @@ function commandText(row: TranscriptRow): string | undefined {
 	if (typeof command === 'string' && command.trim()) { return command; }
 	if (Array.isArray(command) && command.length && command.every(arg => typeof arg === 'string')) {
 		if (command.length === 3 && /^(?:.*\/)?(?:sh|bash|zsh|dash|ksh|fish)$/.test(command[0]) && /^-[a-z]*c$/i.test(command[1])) { return command[2]; }
-		return command.join(' ');
+		return command.map(arg => /^[\w./:@%+=,-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
 	}
 	return row.toolKind === 'execute' ? row.title : undefined;
 }
 
 const activityPaths: Record<string, string> = {
+	subagent: 'M5 2a3 3 0 1 0 .01 0M5 8v5q0 2 2 2h4M14 12a3 3 0 1 0 .01 0',
 	execute: 'M4.5 3.5h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z M5.5 7.5l2 2-2 2 M10.5 12h3',
 	search: 'M14 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0Zm-1.5 4 4.5 4.5',
 	read: 'M6 2.5h4.6q.8 0 1.4.6l3.4 3.4q.6.6.6 1.4V16a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 16V4A1.5 1.5 0 0 1 6 2.5Z M11 3v3a1.5 1.5 0 0 0 1.5 1.5h3 M7.5 10.5h5m-5 3h3.5',
@@ -115,6 +116,7 @@ function activityIcon() {
 }
 
 function activityTitle(row: TranscriptRow, command?: string) {
+	if (row.kind === 'subagent') { return row.title === 'Subagent' ? row.title : 'Subagent · ' + row.title; }
 	if (row.kind === 'thought') { return 'Thoughts'; }
 	if (command) {
 		const verb = row.status === 'completed' ? 'Ran' : row.status === 'in_progress' ? 'Running' : 'Run';
@@ -411,6 +413,17 @@ function executionPanel(command: string, row: TranscriptRow) {
 
 function activityBody(body: HTMLElement, row: TranscriptRow) {
 	if (row.text) { body.append(formatted(row.text)); }
+	if (row.conversation) {
+		for (const entry of row.conversation) {
+			const line = document.createElement('section');
+			const label = document.createElement('strong');
+			label.textContent = entry.kind ? [activityTitle(entry), entry.status?.replaceAll('_', ' ')].filter(Boolean).join(' · ')
+				: entry.role === 'You' ? 'Task' : 'Reply';
+			line.append(label);
+			activityBody(line, entry);
+			body.append(line);
+		}
+	}
 	const command = commandText(row);
 	if (command) { body.append(executionPanel(command, row)); }
 	else if (row.input) { outputBlock(body, 'Input', row.input); }
@@ -439,12 +452,28 @@ function activityBody(body: HTMLElement, row: TranscriptRow) {
 	if (!command && row.output && row.output !== row.terminal && !row.artifacts?.some(part => part.text === row.output)) { outputBlock(body, 'Output', row.output); }
 }
 
+// The live permission card can sit between two rows. Keep ACP row indexes independent of DOM order.
+const transcriptRows: HTMLElement[] = [];
+function trimTranscript(length: number) {
+	while (transcriptRows.length > length) { transcriptRows.pop()!.remove(); }
+}
 const rowModels = new WeakMap<HTMLElement, TranscriptRow>();
 function renderTranscriptRow(index: number, message: TranscriptRow) {
-	let row = messages.children[index] as HTMLElement | undefined;
-	if (!row) { row = document.createElement('article'); messages.append(row); }
+	let row = transcriptRows[index];
+	if (!row) {
+		row = document.createElement('article');
+		transcriptRows.push(row);
+		messages.append(row);
+	}
 	const previous = rowModels.get(row);
 	rowModels.set(row, message);
+	if (message.kind === 'decision') {
+		row.className = 'decision-receipt';
+		const success = message.text === 'Allowed' || message.text === 'Answered';
+		row.replaceChildren(chatGlyph(success ? 'check' : 'close'), message.text + ' · ' + message.role);
+		row.classList.toggle('accepted', success);
+		return;
+	}
 	const edits = message.kind === 'tool' ? fileEdits(message) : [];
 	if (edits.length) {
 		renderEditRow(row, message, edits);
@@ -478,7 +507,7 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		heading.querySelector('path')!.setAttribute('d', activityPaths[icon] ?? activityPaths[message.kind === 'tool' ? 'tool' : 'chevron']);
 		const label = heading.querySelector('span')!;
 		label.textContent = activityTitle(message, command);
-		const labels: Record<string, string> = { in_progress: 'Running', pending: 'Queued', completed: '', failed: 'Failed', cancelled: 'Stopped', ended: 'Turn ended' };
+		const labels: Record<string, string> = { in_progress: 'Running', pending: 'Queued', requires_action: 'Waiting for input', completed: message.kind === 'subagent' ? 'Done' : '', failed: 'Failed', cancelled: 'Stopped', ended: 'Turn ended' };
 		const entries = message.entries;
 		const state = message.status ?? '';
 		heading.querySelector('small')!.textContent = entries ? entries.filter(entry => entry.status === 'completed').length + '/' + entries.length
