@@ -43,7 +43,9 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				</div>
 			</div>
 		</section>
-		<section id="messages" aria-label="Conversation messages"></section>
+		<section id="messages" aria-label="Conversation messages">
+			<section id="agent-request" tabindex="-1" aria-live="polite" aria-label="Agent request" hidden></section>
+		</section>
 	</main>
 	<section id="session-menu" class="popover" aria-labelledby="session-menu-title" hidden>
 		<header><h2 id="session-menu-title"></h2><button type="button" class="icon-button" id="history-close" aria-label="Close sessions" hidden>${icon('M6 6l12 12M18 6 6 18')}</button></header>
@@ -89,10 +91,11 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				<span class="composer-placeholder" aria-hidden="true">${placeholder}</span>
 			</div>
 			<div class="controls">
-				<button id="context" type="button" class="icon-button" aria-controls="context-panel" aria-expanded="false" aria-haspopup="true" aria-label="Add context" title="Add context">${icon('M12 5v14M5 12h14')}</button>
+				<button id="context" type="button" class="icon-button" aria-controls="context-panel" aria-expanded="false" aria-haspopup="true" aria-label="Add context and manage session" title="Add context and manage session">${icon('M12 5v14M5 12h14')}</button>
 				<button id="mode" type="button" aria-label="Agent mode" aria-controls="mode-panel" aria-expanded="false" title="Agent mode">Mode</button>
 				<button id="model" type="button" aria-controls="model-panel" aria-expanded="false" aria-label="Model settings"><span id="model-name">Model</span></button>
 				<span class="controls-spacer"></span>
+				<button type="button" id="jump-request" hidden>Review</button>
 				<button id="send" class="primary" type="submit" aria-label="Send message" title="Send message (Enter)" disabled>${arrow}</button>
 				<button id="stop" class="primary" type="button" aria-label="Stop response" title="Stop response" hidden><span class="square"></span></button>
 			</div>
@@ -104,8 +107,19 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 			<button type="button" data-add="folder">${icon('M3 7V5h6l2 2h10v12H3z')}<span>Folder</span></button>
 			<button type="button" data-add="mention">${icon('M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1')}<span>Mentions</span></button>
 			<button type="button" data-add="command">${icon('M4 4h16v16H4z M14.5 7.5l-5 9')}<span>Commands</span></button>
-			<div class="context-row"><span>Workspace</span><strong id="workspace"></strong></div>
+			<div class="session-links">
+				<button type="button" id="session-tools" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${icon('M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0')}<span>Session actions</span>${icon('m9 6 6 6-6 6')}</button>
+				<button type="button" id="plugin-tools" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${icon('M3 3h7v7H3zM14 14h7v7h-7zM3 14h7v7H3zM17.5 3v7M14 6.5h7')}<span>Plugins</span>${icon('m9 6 6 6-6 6')}</button>
+			</div>
+			<section id="workspace-section" aria-labelledby="workspace-title">
+				<div class="workspace-heading"><h2 id="workspace-title">Workspace</h2>
+					<button id="workspace-add" type="button" aria-label="Add working folder" title="Add working folder and reconnect this session" hidden>${icon('M12 5v14M5 12h14')}</button>
+				</div>
+				<div id="workspace-folders"></div>
+				<p id="workspace-status" role="status" hidden></p>
+			</section>
 		</section>
+		<section id="session-actions" class="popover" role="dialog" aria-labelledby="actions-title" tabindex="-1" hidden></section>
 	</footer>
 	</div>
 	<aside id="sessions-sidebar" aria-label="Agent sessions" hidden>
@@ -118,6 +132,8 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<script src="${resource(media, 'markdown.js')}"></script>
 	<script src="${resource(scripts, 'composer.js')}"></script>
 	<script src="${resource(scripts, 'transcriptView.js')}"></script>
+	<script src="${resource(scripts, 'sessionMenu.js')}"></script>
+	<script src="${resource(scripts, 'decisions.js')}"></script>
 	<script src="${resource(scripts, 'chat.js')}"></script>
 </body></html>`;
 }

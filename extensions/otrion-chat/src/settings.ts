@@ -4,13 +4,18 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { agents, agentLocation, AgentStore, allowed, configuredPath, installIssue, isAgent, setAllowed, supportsKey, type AgentId } from './agents';
+import { PluginManager } from './pluginManager';
 import { agentIds } from './agentCatalog';
-import type { AgentVersion } from './agentUpdates';
+import { AcpClient } from './acp';
+import { homedir } from 'node:os';
+import { bundledVersion, components, parseInstalledVersion, publishedVersions, type AgentComponent } from './agentUpdates';
 
 export function registerSettings(context: vscode.ExtensionContext, store: AgentStore, onSetup: (id: AgentId) => void) {
 	const remote = !!vscode.env.remoteAuthority;
 	let panel: vscode.WebviewPanel | undefined;
-	let currentPage: 'general' | 'agents' = 'general';
+	let currentPage: 'general' | 'agents' | 'plugins' = 'general';
+	let focusPlugins: AgentId | undefined;
+	let pluginName: string | undefined;
 	let focusAgent: AgentId | 'agents' | undefined;
 	const installing = new Map<AgentId, number>();
 	const changingAuth = new Set<AgentId>();
@@ -20,16 +25,16 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 	let revision = 0;
 	let enableChange = Promise.resolve();
 
-	async function showVersion(current: vscode.WebviewPanel, id: AgentId, installed: AgentVersion, force = false) {
-		let target: string | undefined;
-		let label = '';
-		try {
-			const next = await store.availableUpdate(id, installed, force);
-			if (next) { target = next.version; label = ' → ' + next.version; }
-		} catch { label += ' · Update check unavailable'; }
-		if (current === panel) {
-			await current.webview.postMessage({ agentUpdate: { id, installed: installed.version, label, target } });
-		}
+	async function showVersions(current: vscode.WebviewPanel, id: AgentId, history = false, force = false) {
+		const parts = await Promise.all(components(id).map(async part => {
+			const [latest, cached, published] = await Promise.all([
+				store.latest(id, part, force).catch(() => undefined),
+				history ? store.cachedVersions(id, part) : undefined,
+				history ? publishedVersions(id, part).catch(() => []) : undefined,
+			]);
+			return { part, latest: latest?.version, cached, published, fallback: bundledVersion(id, part).version };
+		}));
+		if (current === panel) { await current.webview.postMessage({ agentUpdate: { id, parts } }); }
 	}
 
 	async function notifyUpdates() {
@@ -37,11 +42,16 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			try {
 				const launch = await store.launch(id);
 				if (!launch?.release) { return; }
-				const next = await store.availableUpdate(id, launch.release);
-				if (!next) { return; }
+				const changes = await Promise.all(components(id).map(async part => {
+					const version = part === 'cli' && agents[id].cli ? launch.cliVersion : launch.release!.version;
+					if (!version) { return; }
+					const next = await store.availableUpdate(id, { version }, false, part).catch(() => undefined);
+					return next && part + '-' + next.version;
+				}));
+				const target = changes.filter(Boolean).join('/');
 				const key = 'agentUpdateNotice.' + (vscode.env.remoteAuthority ?? 'local') + '.' + id;
-				if (context.globalState.get(key) === next.version) { return; }
-				return { id, key, target: next.version };
+				if (!target || context.globalState.get(key) === target) { return; }
+				return { id, key, target };
 			} catch { return; }
 		}));
 		const updates = available.filter(item => !!item);
@@ -62,24 +72,19 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		if (!current || currentPage !== 'agents') { return; }
 		const sequence = ++revision;
 		const rows = await Promise.all(ids.map(async id => {
-			const [launch, installed] = await Promise.all([store.launch(id), store.isInstalled(id)]);
+			const launch = await store.launch(id);
+			const installed = !!launch?.release || await store.isInstalled(id);
 			const setting = configuredPath(id);
-			const missingRuntime = 'Install Node.js and restart Otrion.';
+			const missingRuntime = 'Check the managed executable and Node.js installation.';
 			const missing = setting && setting !== agents[id].binary ? 'Check the configured executable: ' + setting : installed ? missingRuntime : 'Not installed';
 			const choice = await store.authChoice(id);
 			const [auth, versions] = await Promise.all([
 				choice.mode === 'cli' && launch && allowed(id) ? store.authStatus(id, launch) : undefined,
 				launch ? store.installedVersions(id, launch) : undefined,
 			]);
-			const labels: string[] = [];
-			if (versions) {
-				labels.push(versions.cli ? vscode.l10n.t('CLI {0}', versions.cli) : vscode.l10n.t('CLI version unavailable'));
-				if (agents[id].npm) {
-					labels.push(versions.adapter ? vscode.l10n.t('ACP adapter {0}', versions.adapter) : vscode.l10n.t('ACP adapter version unavailable'));
-				}
-			}
+			const custom = !!setting && setting !== agents[id].binary;
 			const authenticated = auth === 'Signed in' || auth === 'CLI API key';
-			return { id, release: launch?.release, version: launch?.release?.version, versionLabel: labels.join(' · '), trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
+			return { id, custom, versions, separate: !!launch?.cliVersion, version: launch?.release?.version, trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
 		}));
 		if (panel === current && currentPage === 'agents' && sequence === revision) {
 			for (const row of rows) {
@@ -98,9 +103,22 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			}
 			await current.webview.postMessage({ rows, remote, location: agentLocation() });
 			for (const row of rows) {
-				if (row.release) { void showVersion(current, row.id, row.release); }
+				if (row.version) { void showVersions(current, row.id); }
 			}
 		}
+	}
+
+	async function compareFeatures(web: vscode.Webview) {
+		const columns = await Promise.all(agentIds.map(async id => {
+			try {
+				const launch = allowed(id) && vscode.workspace.isTrusted && await store.launch(id);
+				if (!launch || !allowed(id)) { return { id }; }
+				const probe = new AcpClient(id, launch.command, launch.args, homedir(), { ...process.env, ...launch.env }, () => {});
+				const [features, auth] = await Promise.all([probe.inspectFeatures(context.extension.packageJSON.version), store.authChoice(id)]);
+				return { id, features, cli: auth.mode === 'cli' };
+			} catch { return { id, error: true }; }
+		}));
+		if (panel?.webview === web) { await web.postMessage({ columns }); }
 	}
 
 	async function handle(action: unknown, id: AgentId, value: unknown) {
@@ -110,12 +128,19 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				if (changingAuth.has(id)) { return; }
 				changingAuth.add(id);
 				try { await store.changeAuth(id, action); } finally { changingAuth.delete(id); }
-			} else if (action === 'checkUpdate') {
-				const launch = await store.launch(id);
-				if (panel && launch?.release) { await showVersion(panel, id, launch.release, true); }
+			} else if (action === 'checkUpdate' || action === 'listVersions') {
+				if (panel) { await showVersions(panel, id, true, action === 'checkUpdate'); }
 				return;
-			} else if (action === 'install' || (action === 'update' && typeof value === 'string')) {
+			} else if (action === 'install' || action === 'update') {
 				if (installing.has(id)) { return; }
+				const requested: Partial<Record<AgentComponent, string>> = {};
+				for (const part of components(id)) {
+					if (!value || typeof value !== 'object' || !Object.hasOwn(value, part)) { continue; }
+					const version = (value as Record<string, unknown>)[part];
+					if (typeof version !== 'string' || !parseInstalledVersion(id, version)) { throw new Error('Enter a supported stable version such as 1.2.3.'); }
+					requested[part] = version;
+				}
+				const part = components(id).find(key => requested[key]);
 				const progress = (percent: number) => {
 					if (installing.get(id) === percent) { return; }
 					installing.set(id, percent);
@@ -124,8 +149,10 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				progress(0);
 				void refresh();
 				try {
-					if (action === 'update') { await store.update(id, value as string, progress); }
-					else { await store.install(id, progress); }
+					if (action === 'update') {
+						if (!part) { throw new Error('Choose a version to install.'); }
+						await store.update(id, requested[part]!, progress, part);
+					} else { await store.install(id, progress, requested); }
 					onSetup(id);
 				} finally { installing.delete(id); }
 			} else if (action === 'allow' && typeof value === 'boolean') {
@@ -163,13 +190,19 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 	}), vscode.workspace.onDidChangeConfiguration(e => {
 		if (e.affectsConfiguration('otrion.chat')) { void refresh(); }
 	}), vscode.commands.registerCommand('otrion.settings.open', async (target?: unknown) => {
+		const pluginsTarget = (target as { plugins?: unknown } | undefined)?.plugins;
+		focusPlugins = isAgent(pluginsTarget) ? pluginsTarget : undefined;
+		const name = (target as { name?: unknown } | undefined)?.name;
+		pluginName = focusPlugins && typeof name === 'string' ? name.slice(0, 160) : undefined;
 		focusAgent = isAgent(target) || target === 'agents' ? target : undefined;
 		const marketplace = target === 'marketplace';
-		if (focusAgent) { currentPage = 'agents'; }
+		if (focusPlugins) { currentPage = 'plugins'; }
+		else if (focusAgent) { currentPage = 'agents'; }
 		else if (marketplace || !panel) { currentPage = 'general'; }
 		if (panel) {
 			panel.reveal();
-			if (focusAgent) { void panel.webview.postMessage({ focusAgent }); }
+			if (focusPlugins) { void panel.webview.postMessage({ focusPlugins, pluginName }); }
+			else if (focusAgent) { void panel.webview.postMessage({ focusAgent }); }
 			else if (marketplace) { void panel.webview.postMessage({ focusMarketplace: true }); }
 			void refresh();
 			return;
@@ -178,11 +211,16 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true,
 		});
 		const web = panel.webview;
+		const plugins = new PluginManager(store, web);
 		const listener = web.onDidReceiveMessage(message => {
 			if (message?.action === 'ready') {
-				void web.postMessage({ focusAgent, gallery: vscode.workspace.getConfiguration().get('otrion.marketplace') });
+				void web.postMessage({ focusAgent, focusPlugins, pluginName, gallery: vscode.workspace.getConfiguration().get('otrion.marketplace') });
 				void refresh();
-			} else if (message?.action === 'navigate' && (message.page === 'general' || message.page === 'agents')) {
+			} else if (message?.action === 'plugins' && isAgent(message.id)) {
+				void plugins.handle(message.id, message);
+			} else if (message?.action === 'compareFeatures') {
+				void compareFeatures(web);
+			} else if (message?.action === 'navigate' && (message.page === 'general' || message.page === 'agents' || message.page === 'plugins')) {
 				currentPage = message.page;
 				if (currentPage === 'agents') { void refresh(); }
 			} else if (message?.action === 'focusedAgent' && message.id === focusAgent) {
@@ -215,9 +253,9 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const current = panel;
 		const asset = (file: string) => readFile(context.asAbsolutePath(file), 'utf8');
 		const iconUrl = async (name: string) => 'url("data:image/svg+xml;base64,' + Buffer.from(await asset('media/' + name + '.svg')).toString('base64') + '")';
-		const [css, script, orbit, agentIcons] = await Promise.all([
-			asset('media/settings.css'), asset('out/webview/settings.js'), iconUrl('orbit'),
-			Promise.all(agentIds.map(async id => '#' + id + ' .agent-icon { mask-image: ' + await iconUrl(id) + '; }')),
+		const [css, script, pluginScript, orbit, agentIcons] = await Promise.all([
+			asset('media/settings.css'), asset('out/webview/settings.js'), asset('out/webview/plugins.js'), iconUrl('orbit'),
+			Promise.all(agentIds.map(async id => '#' + id + ' .agent-icon, .matrix .' + id + ', .plugin-agents .' + id + ' { mask-image: ' + await iconUrl(id) + '; }')),
 		]);
 		if (panel !== current) { return; }
 		const nonce = randomBytes(16).toString('base64');
@@ -230,13 +268,16 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				<div class="agent-info">
 					<h3 id="${id}-name">${agent.name}</h3><p class="agent-description" title="${agent.description}">${agent.description}</p><span class="auth" role="status"></span>
 					<small class="install-progress" role="status" hidden></small>
-					<div class="agent-release" hidden><span class="version-label"></span><span class="release-label"></span> <button class="auth-action" data-action="update" hidden>Update</button></div>
+					<button class="agent-release version-toggle" hidden aria-expanded="false" aria-controls="${id}-versions">
+						<span class="versions-title">Versions</span>
+						<span class="version-label"></span><span class="release-label"></span>
+					</button>
 				</div>
 				<button class="primary" disabled>Checking…</button>
 				<span class="enabled" hidden>Enabled</span>
 				<button class="more" popovertarget="${id}-menu" aria-label="More actions for ${agent.name}" title="More actions" disabled>•••</button>
 				<div class="menu" id="${id}-menu" popover>
-					<button data-action="install">Install Otrion-managed adapter</button>
+					<button data-action="install">Install managed versions</button>
 					<button data-action="checkUpdate" hidden>Check for updates</button>
 					${keySupported ? '<button data-action="key">Set up API key</button>' : ''}
 					<button data-action="guide">Provider setup guide</button>
@@ -246,10 +287,23 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 					${keySupported ? `<div class="auth-method" role="group" aria-label="Authentication for ${agent.name}">
 						<button data-action="cli" title="Use the CLI configuration ${agentLocation()}" disabled>CLI account</button><button data-action="key" disabled>API key</button>
 					</div>` : ''}
+					<button class="auth-action open-plugins" type="button">Plugins</button>
 					<button class="auth-action" data-action="login" hidden>Sign in</button>
 					${keySupported ? `<button class="auth-action" data-action="replaceKey" hidden>Replace key</button>
 					<button class="auth-action" data-action="removeKey" hidden>Remove key</button>
 					<p class="auth-note" hidden>Provider API billing applies.</p>` : ''}
+				</div>
+				<div class="version-manager" id="${id}-versions" hidden>
+					${components(id).map(part => {
+						const label = part === 'cli' ? 'CLI' : 'ACP adapter';
+						return `<div class="version-row" data-part="${part}">
+							<label for="${id}-${part}">${label}</label><span class="current-version"></span>
+							<select id="${id}-${part}" aria-label="${agent.name} ${label} version"></select>
+							<input aria-label="Exact ${agent.name} ${label} version" placeholder="1.2.3" maxlength="26" spellcheck="false" hidden>
+							<button class="version-apply" data-action="update" disabled>Update</button>
+						</div>`;
+					}).join('')}
+					<p class="version-hint"></p>
 				</div>
 				<p class="error" role="alert"></p>
 			</section>`;
@@ -257,7 +311,8 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const icon = (path: string) => `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
 		const navigation = [
 			{ page: 'general', label: 'General', symbol: 'M2 5h7m3 0h2M2 11h2m3 0h7M9 3.5h3v3H9zM4 9.5h3v3H4z' },
-			{ page: 'agents', label: 'Agents', symbol: 'M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM4.5 6l2 2-2 2m4.5 0h2.5' }
+			{ page: 'agents', label: 'Agents', symbol: 'M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM4.5 6l2 2-2 2m4.5 0h2.5' },
+			{ page: 'plugins', label: 'Plugins', symbol: 'M2 2h5v5H2zM9 9h5v5H9zM2 9h5v5H2zM11.5 2v5M9 4.5h5' }
 		].map(({ page, label, symbol }) =>
 			`<button type="button" aria-label="${label}" title="${label}" aria-controls="page-${page}" aria-current="${currentPage === page ? 'page' : 'false'}">${icon(symbol)}<span>${label}</span></button>`
 		).join('');
@@ -278,6 +333,46 @@ ${agentIcons.join('\n')}</style>
 			<div id="page-agents" ${currentPage === 'agents' ? '' : 'hidden'}><h1>Agents</h1>
 			${remote ? `<p class="agent-host">${vscode.l10n.t('Agents run {0}.', agentLocation())}</p>` : ''}
 			<div class="catalog agent-catalog"><div class="agent-search">${icon('M11 11l3 3M12 7a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z')}<input id="search" type="search" placeholder="Search agents…" aria-label="Search agents"></div>
-			<div class="agents">${cards}</div><p id="empty" hidden>No matching agents.</p></div></div></main><script nonce="${nonce}">${script}</script></body></html>`;
+			<div class="agents">${cards}</div><p id="empty" hidden>No matching agents.</p></div>
+			<details id="comparison"><summary>Compare agent features</summary>
+			<p>Checked on this host without starting a conversation. Open <strong>+ → Session actions</strong> in chat to manage the current conversation.</p>
+			<div class="matrix" tabindex="0" role="region" aria-label="Agent feature comparison"><table><thead><tr><th scope="col">Feature</th>${agentIds.map(id => '<th scope="col"><span class="agent-icon ' + id + '" aria-hidden="true"></span>' + agents[id].name + '</th>').join('')}</tr></thead><tbody></tbody></table></div>
+			<p>Requests and child sessions appear when the agent reports them. Local changes stay in this workspace. CLI actions depend on your installed version and session ID.</p>
+			<button type="button" class="auth-action" id="check-features">Refresh features</button><span id="feature-status" role="status"></span></details>
+			</div>
+			<div id="page-plugins" ${currentPage === 'plugins' ? '' : 'hidden'}>
+				<h1>Plugins</h1>
+				<div class="plugin-agents" role="group" aria-label="Agent">
+					${agentIds.map(id => `<button data-agent="${id}"><span aria-hidden="true" class="agent-icon ${id}"></span>${agents[id].name}</button>`).join('')}
+				</div>
+				<div class="plugin-catalog">
+					<div class="plugin-tools">
+						<label class="plugin-search">${icon('M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0M10 10l4 4')}<input id="plugin-search" type="search" aria-label="Search plugins, skills and MCP" maxlength="160"></label>
+						<div class="plugin-tabs">
+							<button data-page="marketplace">Browse marketplace</button>
+							<button data-page="installed" hidden>Back to installed</button>
+						</div>
+					</div>
+					<div class="plugin-toolbar">
+						<div class="plugin-filters" role="group" aria-label="Filter installed items">
+							<button data-filter="all" aria-pressed="true">All</button>
+							<button data-filter="plugin">Plugins</button>
+							<button data-filter="mcp">MCP</button>
+							<button data-filter="skill">Skills</button>
+						</div>
+						<select id="plugin-source" aria-label="Marketplace source" hidden></select>
+						<button id="plugin-google" hidden>Google catalog ↗</button>
+						<button data-page="sources" hidden>Sources</button>
+						<button id="plugin-direct" hidden></button>
+						<button id="plugin-refresh" title="Refresh list" aria-label="Refresh list">${icon('M13 6a5.5 5.5 0 1 0 .2 3.5M13 2v4H9')}</button>
+					</div>
+					<template id="plugin-glyphs">${icon('M2 2h5v5H2zM9 9h5v5H9zM2 9h5v5H2zM11.5 2v5M9 4.5h5')}${icon('M5 2v4m6-4v4M2 6h12M3.5 6v1.5a4.5 4.5 0 0 0 9 0V6M8 12v2.5')}${icon('M3 2h6l4 4v8H3zM9 2v4h4M6 9h4m-4 2.5h3')}</template>
+					<p id="plugin-profile" hidden>Antigravity manages plugins in the CLI profile. API key sessions use a separate profile.</p>
+					<div id="plugin-status" role="status"></div>
+					<div id="plugin-editor" hidden></div>
+					<div id="plugin-list"></div>
+					<button id="plugin-more" class="auth-action" hidden>Show more</button>
+				</div>
+			</div></main><script nonce="${nonce}">${pluginScript}\n${script}</script></body></html>`;
 	}), { dispose: () => { clearTimeout(loginRefresh); loginTerminals.clear(); panel?.dispose(); } });
 }

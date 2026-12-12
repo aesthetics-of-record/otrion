@@ -1,8 +1,9 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, open, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, open, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
@@ -12,9 +13,9 @@ import * as vscode from 'vscode';
 import { parseAccountQuota, readClaudeQuota, readLinkedQuota } from './accountQuota';
 import { AcpClient } from './acp';
 import { configureAntigravityKeyProfile, installAntigravity } from './antigravity';
-import { installGrok } from './grok';
+import { grokEnvironment, installGrok } from './grok';
 import { agents, agentIds, retiredAgents, type AgentId } from './agentCatalog';
-import { bundledVersion, compareVersions, isNewer, latestRelease, parseInstalledVersion, type AgentRelease, type AgentVersion } from './agentUpdates';
+import { bundledVersion, compareVersions, components, exactRelease, isNewer, latestRelease, parseInstalledVersion, primaryComponent, type AgentComponent, type AgentRelease, type AgentVersion } from './agentUpdates';
 export { agents, isAgent, type AgentId } from './agentCatalog';
 
 export function agentLocation() {
@@ -145,7 +146,7 @@ function retiredInstall(name: string) {
 }
 
 export class AgentStore {
-	constructor(private readonly root: string, private readonly secrets: vscode.SecretStorage, private readonly lookupRelease = latestRelease) {}
+	constructor(private readonly root: string, private readonly secrets: vscode.SecretStorage, private readonly lookupRelease = (id: AgentId, part: AgentComponent) => latestRelease(id, fetch, part)) {}
 
 	private authKey(id: string) {
 		// SecretStorage belongs to the client even when the adapter runs on a remote host.
@@ -208,6 +209,16 @@ export class AgentStore {
 			.map(dir => rm(path.join(this.root, dir.name), { recursive: true, force: true, maxRetries: 5 })));
 	}
 
+	/** Run plugin management with the selected CLI and profile, without copying any saved API key. */
+	async pluginCommand(id: AgentId) {
+		const launch = await this.launch(id);
+		if (!launch) { return; }
+		const env = { ...process.env, ...launch.env };
+		const key = (await this.authChoice(id)).mode === 'key';
+		if (key && id === 'grok') { env.GROK_HOME = path.join(this.root, 'grok-api-key'); }
+		return { command: launch.command, args: launch.baseArgs, env, key };
+	}
+
 	async sessionCommand(id: AgentId, launch: Command & { env?: NodeJS.ProcessEnv }) {
 		const { mode, key } = await this.credentials(id);
 		const env = { ...process.env, ...launch.env };
@@ -255,46 +266,112 @@ export class AgentStore {
 		return { directory, entry, release };
 	}
 
-	private async installed(id: AgentId) {
+	private cliDirectory(id: AgentId, version: string) {
+		return path.join(this.root, 'cli', id + '-' + version);
+	}
+
+	private async cliExecutable(id: AgentId, directory: string) {
+		const pkg = path.join(directory, 'node_modules', agents[id].cli!.package);
+		if (id === 'claude') {
+			// Current packages install a native executable on every OS. Earlier ones shipped cli.js.
+			return await executable(path.join(pkg, 'bin', 'claude.exe')) ?? await executable(path.join(pkg, 'cli.js'));
+		}
+		// Prefer the native binary so the adapter can spawn it directly, including on Windows.
+		const binary = process.platform === 'win32' ? 'codex.exe' : 'codex';
+		for (const base of [pkg + '-' + process.platform + '-' + process.arch, pkg]) {
+			const vendor = path.join(base, 'vendor');
+			for (const target of await readdir(vendor).catch(() => [])) {
+				for (const folder of ['bin', 'codex']) {
+					const file = await executable(path.join(vendor, target, folder, binary));
+					if (file) { return file; }
+				}
+			}
+		}
+		return executable(path.join(pkg, 'bin', 'codex.js'));
+	}
+
+	async cachedVersions(id: AgentId, part: AgentComponent) {
+		const separate = part === 'cli' && !!agents[id].cli;
 		let dirs;
-		try { dirs = await readdir(this.root, { withFileTypes: true }); }
-		catch (error) { if (error.code === 'ENOENT') { return undefined; } throw error; }
+		try { dirs = await readdir(separate ? path.join(this.root, 'cli') : this.root, { withFileTypes: true }); }
+		catch (error) { if (error.code === 'ENOENT') { return []; } throw error; }
 		const prefix = id + '-';
 		const candidates = await Promise.all(dirs.map(async dir => {
 			if (!dir.isDirectory() || !dir.name.startsWith(prefix)) { return undefined; }
 			const release = parseInstalledVersion(id, dir.name.slice(prefix.length));
 			if (!release) { return undefined; }
+			if (separate) { return await this.cliExecutable(id, this.cliDirectory(id, release.version)) ? release : undefined; }
 			const install = this.installation(id, release);
-			return await fileExists(path.join(install.directory, install.entry)) ? install : undefined;
+			return await fileExists(path.join(install.directory, install.entry)) ? release : undefined;
 		}));
-		return candidates.filter(item => !!item).sort((a, b) => compareVersions(b.release, a.release))[0];
+		return candidates.filter(item => !!item).sort((a, b) => compareVersions(b, a)).map(item => item.version);
+	}
+
+	private selectionFile(id: AgentId) { return path.join(this.root, 'active-' + id + '.json'); }
+
+	private async installed(id: AgentId) {
+		let selection: { version: string; cli?: string } | undefined;
+		try { selection = JSON.parse(await readFile(this.selectionFile(id), 'utf8')); }
+		catch (error) {
+			if (error instanceof SyntaxError) { return undefined; }
+			if (error.code !== 'ENOENT') { throw error; }
+		}
+		// Pre-selection installs used the highest available adapter or native CLI.
+		const version = selection ? selection.version : (await this.cachedVersions(id, primaryComponent(id)))[0];
+		if (!version) { return undefined; }
+		const release = typeof version === 'string' && parseInstalledVersion(id, version);
+		if (!release) { return undefined; }
+		const install = this.installation(id, release);
+		if (!await fileExists(path.join(install.directory, install.entry))) { return undefined; }
+		const cliVersion = selection?.cli;
+		if (cliVersion === undefined) { return { ...install, cliVersion, cliPath: undefined }; }
+		if (!agents[id].cli || typeof cliVersion !== 'string' || !parseInstalledVersion(id, cliVersion)) { return undefined; }
+		const cliPath = await this.cliExecutable(id, this.cliDirectory(id, cliVersion));
+		return cliPath ? { ...install, cliVersion, cliPath } : undefined;
 	}
 
 	async isInstalled(id: AgentId) { return !!await this.installed(id); }
 
-	private readonly releases = new Map<AgentId, { until: number; result: Promise<AgentRelease> }>();
+	private readonly releases = new Map<string, { until: number; result: Promise<AgentRelease> }>();
 
-	async availableUpdate(id: AgentId, current: AgentVersion, force = false) {
-		let cached = this.releases.get(id);
+	async latest(id: AgentId, part: AgentComponent, force = false) {
+		const key = id + '.' + part;
+		let cached = this.releases.get(key);
 		if (force || !cached || cached.until <= Date.now()) {
-			const result = this.lookupRelease(id);
+			const result = this.lookupRelease(id, part);
 			cached = { result, until: Date.now() + 3_600_000 };
-			this.releases.set(id, cached);
+			this.releases.set(key, cached);
 			const entry = cached;
 			void result.catch(() => { entry.until = Date.now() + 60_000; });
 		}
-		const next = await cached.result;
+		return cached.result;
+	}
+
+	async availableUpdate(id: AgentId, current: AgentVersion, force = false, part = primaryComponent(id)) {
+		const next = await this.latest(id, part, force);
 		return isNewer(next, current) ? next : undefined;
 	}
 
 	async launch(id: AgentId) {
+		const setting = configuredPath(id) || agents[id].binary;
+		const install = setting === agents[id].binary ? await this.installed(id) : undefined;
+		return this.resolveLaunch(id, setting, install);
+	}
+
+	private async resolveLaunch(id: AgentId, setting: string, install?: { directory: string; entry: string; release: AgentVersion; cliVersion?: string; cliPath?: string }) {
 		const agent = agents[id];
-		const setting = configuredPath(id) || agent.binary;
-		const install = setting === agent.binary ? await this.installed(id) : undefined;
 		const remote = !!vscode.env.remoteAuthority;
 		const env: NodeJS.ProcessEnv = { ...(remote ? remoteRuntimePath() : {}), ...agent.env };
 		let base: Command | undefined;
+		const cliVersion = install?.cliVersion;
+		let cliPath: string | undefined;
 		if (install) {
+			if (cliVersion && agent.cli) {
+				cliPath = install.cliPath ?? await this.cliExecutable(id, this.cliDirectory(id, cliVersion));
+				if (!cliPath) { return undefined; }
+				env[agent.cli.variable] = cliPath;
+				if (id === 'claude') { env.DISABLE_AUTOUPDATER = '1'; }
+			}
 			base = await this.managedCommand(id, install.directory, install.entry, remote, env);
 		} else {
 			base = await resolveCommand(setting, agent.npm?.package, agent.npm?.entry);
@@ -310,8 +387,9 @@ export class AgentStore {
 			}
 		}
 		if (!base) { return undefined; }
+		if (id === 'grok') { Object.assign(env, await grokEnvironment(this.root)); }
 		return { ...base, baseArgs: base.args, args: [...base.args, ...(agent.args ?? [])], env,
-			release: install?.release, directory: install?.directory, source: install ? 'Installed by Otrion' : 'External installation' };
+			cliPath, cliVersion, release: install?.release, directory: install?.directory, source: install ? 'Installed by Otrion' : 'External installation' };
 	}
 
 	private async managedCommand(id: AgentId, directory: string, relativeEntry: string, remote: boolean, env: NodeJS.ProcessEnv) {
@@ -344,6 +422,11 @@ export class AgentStore {
 
 	private async authCommand(id: AgentId, launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
 		if (id === 'claude') { return { command: launch.command, args: [...launch.args, '--cli', 'auth'] }; }
+		if (launch.cliPath) {
+			const cli = await packageCommand(launch.cliPath, !!vscode.env.remoteAuthority);
+			if (!cli) { throw new Error('Cannot launch the selected Codex CLI.'); }
+			return { command: cli.command, args: [...cli.args, 'login'] };
+		}
 		if (launch.args.length) {
 			try {
 				const cli = createRequire(launch.args[0]).resolve('@openai/codex/bin/codex.js');
@@ -425,7 +508,7 @@ export class AgentStore {
 		return terminal;
 	}
 
-	private async installNpm(id: AgentId, staging: string, release: AgentVersion) {
+	private async installNpm(packageName: string, staging: string, release: AgentVersion) {
 		const remote = !!vscode.env.remoteAuthority;
 		let npm: Command | undefined;
 		if (remote) {
@@ -441,68 +524,116 @@ export class AgentStore {
 		}
 		const args = [...npm.args, 'install', '--prefix', staging, '--global=false', '--include=optional', '--no-save', '--no-package-lock', '--no-audit', '--no-fund'];
 		if (remote) { args.push('--cache', path.join(this.root, 'npm-cache')); }
-		args.push(agents[id].npm!.package + '@' + release.version);
+		args.push(packageName + '@' + release.version);
 		const env = { ...process.env, ...(remote ? remoteRuntimePath() : {}) };
-		await promisify(execFile)(npm.command, args, { cwd: staging, env, timeout: 300_000, windowsHide: true });
-	}
-
-	async install(id: AgentId, progress?: (percent: number) => void) {
-		if (await this.isInstalled(id)) { return; }
-		const bundled = bundledVersion(id);
-		// Start from the publisher's current release. The bundled one is the fallback when it cannot be found or verified.
-		const latest = await this.availableUpdate(id, bundled).catch(() => undefined);
-		if (latest && !installIssue(id)) {
-			try {
-				await this.installRelease(id, latest, true, progress);
-				return;
-			} catch {
-				// Fall back to the bundled release below.
-			}
+		try {
+			await promisify(execFile)(npm.command, args, { cwd: staging, env, timeout: 300_000, windowsHide: true });
+		} catch (error) {
+			const reason = String(error.stderr).match(/(?:error|ERR!) code (\w+)/i)?.[1];
+			if (reason === 'ETARGET' || reason === 'E404') { throw new Error(packageName + ' ' + release.version + ' is unavailable from this npm registry.'); }
+			throw new Error('Could not install ' + packageName + ' ' + release.version + (reason ? ' (' + reason + ')' : '') + '. Check npm and try again.', { cause: error });
 		}
-		await this.installRelease(id, bundled, false, progress);
 	}
 
-	async update(id: AgentId, target: string, progress?: (percent: number) => void) {
+	async install(id: AgentId, progress?: (percent: number) => void, requested: Partial<Record<AgentComponent, string>> = {}) {
+		if (await this.isInstalled(id)) { return; }
+		await this.activate(id, requested, progress);
+	}
+
+	async update(id: AgentId, target: string, progress?: (percent: number) => void, part = primaryComponent(id)) {
+		if (!components(id).includes(part) || !parseInstalledVersion(id, target)) { throw new Error('Enter a supported stable version such as 1.2.3.'); }
 		const launch = await this.launch(id);
 		if (!vscode.workspace.isTrusted || !launch?.release) { throw new Error('Updates require an Otrion-managed agent in a trusted workspace.'); }
-		if (launch.release.version === target) { return; }
-		const release = await this.availableUpdate(id, launch.release);
-		if (release?.version !== target) { throw new Error('The available release changed. Check for updates again.'); }
-		await this.installRelease(id, release, true, progress);
+		const primary = primaryComponent(id);
+		if ((part === primary ? launch.release.version : launch.cliVersion) === target) { return; }
+		const requested = { [primary]: launch.release.version, [part]: target };
+		if (part === 'adapter') {
+			// Split legacy installs without silently changing their CLI on an adapter update.
+			const version = launch.cliVersion ?? (await this.installedVersions(id, launch)).cli;
+			if (!version || !parseInstalledVersion(id, version)) { throw new Error('Choose a separate CLI version first.'); }
+			requested.cli = version;
+		}
+		await this.activate(id, requested, progress);
 	}
 
-	private async installRelease(id: AgentId, release: AgentRelease, update: boolean, progress?: (percent: number) => void) {
-		const install = this.installation(id, release);
-		const issue = installIssue(id);
-		if (issue) { throw new Error(issue); }
-		await mkdir(this.root, { recursive: true });
-		const staging = await mkdtemp(path.join(this.root, id + '-install-'));
+	private async resolveRelease(id: AgentId, part: AgentComponent, version?: string): Promise<AgentRelease> {
+		if (version === undefined) { return this.latest(id, part).catch(() => bundledVersion(id, part)); }
+		if (!parseInstalledVersion(id, version)) { throw new Error('Enter a supported stable version such as 1.2.3.'); }
+		if (agents[id].npm || (await this.cachedVersions(id, part)).includes(version)) { return { version }; }
+		const latest = await this.latest(id, part).catch(() => undefined);
+		return latest?.version === version ? latest : exactRelease(id, part, version);
+	}
+
+	private async stage(directory: string, prepare: (staging: string) => Promise<void>, ready: () => Promise<boolean>) {
+		if (await ready()) { return false; }
+		await mkdir(path.dirname(directory), { recursive: true });
+		const staging = await mkdtemp(directory + '-install-');
 		try {
-			progress?.(25);
-			const downloaded = (fraction: number) => progress?.(25 + Math.floor(fraction * 50));
-			if (agents[id].npm) { await this.installNpm(id, staging, release); }
-			else if (id === 'grok') { await installGrok(staging, fetch, release.archive, downloaded); }
-			else { await installAntigravity(staging, fetch, release.archive, downloaded); }
-			progress?.(75);
-			if (!await fileExists(path.join(staging, install.entry))) { throw new Error('The downloaded adapter is missing its entry point.'); }
-			if (update) {
-				const remote = !!vscode.env.remoteAuthority;
-				const env = { ...process.env, ...(remote ? remoteRuntimePath() : {}), ...agents[id].env };
-				const cli = await this.managedCommand(id, staging, install.entry, remote, env);
-				if (!cli) { throw new Error('The updated agent could not be launched.'); }
-				const client = new AcpClient(id, cli.command, [...cli.args, ...(agents[id].args ?? [])], homedir(), env, () => {});
-				await client.checkProtocol(vscode.version);
-			}
-			progress?.(90);
-			try {
-				await rename(staging, install.directory);
-			} catch (error) {
+			await prepare(staging);
+			try { await rename(staging, directory); return true; }
+			catch (error) {
 				// Another window can finish the same install first.
-				if (!await fileExists(path.join(install.directory, install.entry))) { throw error; }
+				if (!await ready()) { throw error; }
+				return false;
 			}
 		} finally {
 			await rm(staging, { recursive: true, force: true, maxRetries: 5 });
 		}
+	}
+
+	private async activate(id: AgentId, requested: Partial<Record<AgentComponent, string>>, progress?: (percent: number) => void) {
+		const agent = agents[id];
+		const issue = installIssue(id);
+		if (issue) { throw new Error(issue); }
+		if (!vscode.workspace.isTrusted) { throw new Error('Trust this workspace to install agents.'); }
+		const setting = configuredPath(id);
+		if (setting && setting !== agent.binary) { throw new Error('Clear the external executable setting to manage versions in Otrion.'); }
+		const part = primaryComponent(id);
+		const [release, cli] = await Promise.all([
+			this.resolveRelease(id, part, requested[part]),
+			agent.cli ? this.resolveRelease(id, 'cli', requested.cli) : undefined,
+		]);
+		progress?.(10);
+		if (cli && agent.cli) {
+			const directory = this.cliDirectory(id, cli.version);
+			const pkg = agent.cli.package;
+			await this.stage(directory, async staging => {
+				await this.installNpm(pkg, staging, cli);
+				if (!await this.cliExecutable(id, staging)) { throw new Error('The selected CLI has no executable for this host.'); }
+			}, async () => !!await this.cliExecutable(id, directory));
+		}
+		const install = this.installation(id, release);
+		const verify = async (directory: string) => {
+			progress?.(80);
+			const launch = await this.resolveLaunch(id, agent.binary, { ...install, directory, cliVersion: cli?.version });
+			if (!launch) { throw new Error('The selected agent could not be launched.'); }
+			if (cli) {
+				const actual = (await this.installedVersions(id, launch)).cli;
+				if (actual !== cli.version) {
+					throw new Error('ACP adapter ' + release.version + ' could not start CLI ' + cli.version + (actual ? ' (reported ' + actual + ')' : '') + '. Choose another version.');
+				}
+			}
+			const client = new AcpClient(id, launch.command, launch.args, homedir(), { ...process.env, ...launch.env }, () => {});
+			await client.checkProtocol(vscode.version);
+		};
+		progress?.(cli ? 50 : 20);
+		const verified = await this.stage(install.directory, async staging => {
+			const downloaded = (fraction: number) => progress?.(20 + Math.floor(fraction * 55));
+			if (agent.npm) { await this.installNpm(agent.npm.package, staging, release); }
+			else if (id === 'grok') { await installGrok(staging, fetch, release.archive, downloaded); }
+			else { await installAntigravity(staging, fetch, release.archive, downloaded); }
+			if (!await fileExists(path.join(staging, install.entry))) { throw new Error('The selected release has no ACP entry point.'); }
+			await verify(staging);
+		}, () => fileExists(path.join(install.directory, install.entry)));
+		if (!verified) { await verify(install.directory); }
+
+		// Publish the pair in one rename. Running sessions retain their original executable paths.
+		const active = this.selectionFile(id);
+		const temp = active + '.' + randomUUID();
+		try {
+			await writeFile(temp, JSON.stringify({ version: release.version, cli: cli?.version }));
+			await rename(temp, active);
+		} finally { await rm(temp, { force: true }); }
 		progress?.(100);
 	}
 }

@@ -52,7 +52,10 @@ export interface ChatMessage {
 	/** Set on user messages that mention files or folders. */
 	parts?: MessagePart[];
 	messageId?: string;
-	kind?: 'thought' | 'tool' | 'plan' | 'notice' | 'compaction';
+	kind?: 'thought' | 'tool' | 'plan' | 'notice' | 'compaction' | 'subagent' | 'decision';
+	childId?: string;
+	parentId?: string;
+	conversation?: ChatMessage[];
 	compactionId?: string;
 	title?: string;
 	status?: string;
@@ -65,6 +68,10 @@ export interface ChatMessage {
 	exit?: string;
 	artifacts?: { label: string; text?: string; before?: string; after?: string; image?: string }[];
 	entries?: { content: string; status: string }[];
+}
+
+export function firstPrompt(messages: readonly ChatMessage[]) {
+	return messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || undefined;
 }
 
 const limit = 32000;
@@ -119,6 +126,30 @@ function appendUserPart(row: ChatMessage, block: ContentBlock, text: string) {
 /** Apply the same ordered ACP updates to live turns and session/load replay. */
 export function applyTranscriptUpdate(rows: ChatMessage[], agent: string, update: SessionUpdate): number | undefined {
 	const type = update.sessionUpdate;
+	if (type === 'subagent_update' && update.sessionId) {
+		let index = rows.findLastIndex(row => row.childId === update.sessionId);
+		if (index < 0) {
+			index = rows.push({ role: agent, kind: 'subagent', childId: update.sessionId, parentId: update.parentId,
+				title: 'Subagent', text: '', status: 'pending', conversation: [] }) - 1;
+		}
+		const row = rows[index];
+		row.title = update.title || row.title;
+		row.text = update.description ?? row.text;
+		const state = update.state;
+		if (state) {
+			row.status = state.state === 'running' ? 'in_progress' : state.state === 'idle'
+				? state.stopReason === 'error' ? 'failed' : state.stopReason === 'cancelled' ? 'cancelled' : 'completed'
+				: state.state;
+		}
+		return index;
+	}
+	if (update.childId) {
+		const index = rows.findLastIndex(row => row.childId === update.childId);
+		const child = rows[index];
+		if (!child?.conversation) { return; }
+		const changed = applyTranscriptUpdate(child.conversation, child.title ?? agent, { ...update, childId: undefined });
+		return changed === undefined ? undefined : index;
+	}
 	if (type === 'tool_call' || type === 'tool_call_update') {
 		if (!update.toolCallId) { return; }
 		let index = rows.findLastIndex(row => row.kind === 'tool' && row.toolCallId === update.toolCallId);
@@ -130,8 +161,8 @@ export function applyTranscriptUpdate(rows: ChatMessage[], agent: string, update
 		row.title = update.title ?? row.title ?? update.name ?? update.kind ?? 'Tool call';
 		row.status = update.status ?? row.status;
 		if (Array.isArray(update.locations)) { row.locations = update.locations.filter(loc => typeof loc?.path === 'string'); }
-		if (update.rawInput != null) { row.input = pretty(update.rawInput); }
-		if (update.rawOutput != null) { row.output = pretty(update.rawOutput); }
+		if (update.rawInput !== undefined && update.rawInput !== null) { row.input = pretty(update.rawInput); }
+		if (update.rawOutput !== undefined && update.rawOutput !== null) { row.output = pretty(update.rawOutput); }
 		const meta = update._meta;
 		const snapshot = meta?.terminal_output?.data;
 		const delta = meta?.terminal_output_delta?.data;

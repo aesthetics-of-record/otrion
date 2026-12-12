@@ -1,12 +1,31 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
-import { chmod, rename } from 'node:fs/promises';
+import { chmod, mkdir, rename } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
 
 import type { AgentArchive, AgentRelease } from './agentUpdates';
 import { downloadVerified } from './download';
 
 export const grokVersion = '2.0.15';
+
+// Grok also discovers Claude plugins and marketplaces under HOME, even with
+// compatibility disabled. Keep its own account and installs in GROK_HOME.
+export async function grokEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
+	const home = path.join(root, 'grok-home');
+	await mkdir(home, { recursive: true, mode: 0o700 });
+	return {
+		HOME: home,
+		...(process.platform === 'win32' ? { USERPROFILE: home } : {}),
+		GROK_HOME: process.env.GROK_HOME || path.join(homedir(), '.grok'),
+		GROK_CLAUDE_SKILLS_ENABLED: '0',
+		GROK_CLAUDE_MCPS_ENABLED: '0',
+		GROK_CLAUDE_HOOKS_ENABLED: '0',
+		GROK_CURSOR_SKILLS_ENABLED: '0',
+		GROK_CURSOR_MCPS_ENABLED: '0',
+		GROK_CURSOR_HOOKS_ENABLED: '0',
+	};
+}
 
 // Grok Build's unified release feed: the 2.x builds that include Cursor's agent. The storage bucket mirrors it.
 const feeds = ['https://x.ai/cli/unified/', 'https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/'];
@@ -36,7 +55,7 @@ function buildName(version: string, target: string) {
 }
 
 /** Reads the newest stable Grok Build release and its digest from the unified feed. */
-export async function latestGrokRelease(download: typeof fetch = fetch): Promise<AgentRelease> {
+export async function latestGrokRelease(download: typeof fetch = fetch, requested?: string): Promise<AgentRelease> {
 	const target = platform();
 	if (!target) { throw new Error('Grok Build is unavailable on this host.'); }
 	const read = async (url: string) => {
@@ -48,8 +67,8 @@ export async function latestGrokRelease(download: typeof fetch = fetch): Promise
 	for (const feed of feeds) {
 		try {
 			// Windows releases move only after their builds are signed.
-			const version = (await read(feed + (target.startsWith('windows-') ? 'latest-windows' : 'latest'))).split(/\s+/)[0];
-			if (!/^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(version)) { throw new Error('The publisher did not return a supported release for this host.'); }
+			const version = requested ?? (await read(feed + (target.startsWith('windows-') ? 'latest-windows' : 'latest'))).split(/\s+/)[0];
+			if (!/^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(version) || Number(version.split('.')[0]) < 2) { throw new Error('The publisher did not return a supported release for this host.'); }
 			const build = buildName(version, target);
 			const digest = (await read(feed + build + '.sha256')).split(/\s+/)[0];
 			if (!/^[a-f0-9]{64}$/.test(digest)) { throw new Error('The publisher did not return a supported release for this host.'); }

@@ -7,9 +7,20 @@ import { createInterface, type Interface } from 'node:readline';
 
 import { agents, type AgentId } from './agentCatalog';
 
+import { AgentRequests } from './agentRequests';
 import type { ContentBlock, ToolContent, ChatMessage } from './transcript';
 
+export interface SessionResources {
+	additionalDirectories?: string[];
+	mcpServers?: ({ type: 'http'; name: string; url: string; headers: never[] }
+		| { name: string; command: string; args: string[]; env: never[] })[];
+}
+
 export interface SessionUpdate {
+	sessionId?: string;
+	childId?: string;
+	parentId?: string;
+	state?: { state: string; stopReason?: string };
 	_meta?: {
 		terminal_output?: { data?: string };
 		terminal_output_delta?: { data?: string };
@@ -85,7 +96,7 @@ interface AcpResult {
 	configOptions?: unknown;
 	modes?: { currentModeId: string; availableModes: { id: string; name: string; description?: string }[] };
 	models?: { currentModelId: string; availableModels: { modelId: string; name: string; description?: string }[] };
-	agentCapabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean }; loadSession?: boolean; sessionCapabilities?: { list?: object } };
+	agentCapabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean }; loadSession?: boolean; mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { list?: object; close?: object; title?: object; fork?: object; delete?: object; additionalDirectories?: object } };
 	protocolVersion?: number;
 	sessionId?: string;
 	stopReason?: string;
@@ -103,7 +114,7 @@ export class AcpClient {
 	#pending = new Map<number, PendingRequest>();
 	#nextId = 0;
 	#closed = false;
-	#codexQuotaProbe = false;
+	#codexAppServer = false;
 	#sessionId?: string;
 	#configOptions: { category?: string; id?: string }[] = [];
 	#legacyOptions = new Map<'mode' | 'model', { currentValue: string; options: { value: string; name: string; description?: string }[] }>();
@@ -112,8 +123,13 @@ export class AcpClient {
 	get closed() { return this.#closed; }
 
 	#onUpdate: (update: SessionUpdate) => void;
+	readonly #children = new Map<string, string>();
+	readonly requests = new AgentRequests(message => this.#write(message), receipt => this.onRequest?.(receipt));
+	#resources: SessionResources = {};
+	#canClose = false;
+	features = { fork: false, title: false, delete: false, directories: false, http: false, history: false };
 
-	constructor(private readonly id: AgentId, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void) {
+	constructor(private readonly id: AgentId, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void, private readonly onRequest?: (receipt?: string) => void) {
 		this.#onUpdate = onUpdate;
 		this.#process = spawn(command, args, {
 			cwd,
@@ -140,6 +156,7 @@ export class AcpClient {
 		const result = await this.#request('initialize', {
 			protocolVersion: 1,
 			clientCapabilities: {
+				...(this.onRequest ? { elicitation: { form: {} }, subagents: {} } : {}),
 				_meta: { terminal_output: true, terminal_output_delta: true },
 				session: { configOptions: { boolean: {} }, notices: {}, compaction: {} },
 			},
@@ -148,28 +165,53 @@ export class AcpClient {
 		if (result?.protocolVersion !== 1) {
 			throw new Error('ACP agent did not negotiate protocol version 1.');
 		}
+		const caps = result.agentCapabilities;
+		const sessions = caps?.sessionCapabilities;
+		this.features = {
+			fork: !!sessions?.fork && !!caps?.loadSession, title: !!sessions?.title, delete: !!sessions?.delete,
+			directories: !!sessions?.additionalDirectories, http: !!caps?.mcpCapabilities?.http, history: !!sessions?.list && !!caps?.loadSession,
+		};
 		this.supportsSteering = result._meta?.steering?.supported === true;
 		this.supportsImages = result.agentCapabilities?.promptCapabilities?.image === true;
 		this.supportsEmbeddedContext = result.agentCapabilities?.promptCapabilities?.embeddedContext === true;
 		return result;
 	}
 
+	async inspectFeatures(version: string) {
+		try {
+			await this.#initialize(version, 8000);
+			return { ...this.features, steering: this.supportsSteering, images: this.supportsImages };
+		} finally { this.dispose(); }
+	}
+
 	async checkProtocol(version: string) {
 		try { await this.#initialize(version); }
-		finally {
-			// Windows cannot move the staged release while its executable is open.
-			const exited = process.platform === 'win32' && !this.#closed
-				? once(this.#process, 'close', { signal: AbortSignal.timeout(5000) }) : undefined;
-			this.dispose();
-			await exited;
-		}
+		finally { await this.shutdown(); }
+	}
+
+	/** Let the current writer exit before moving its executable or reopening its session. */
+	async shutdown() {
+		const exited = !this.#closed && this.#process.pid
+			? once(this.#process, 'close', { signal: AbortSignal.timeout(5000) }) : undefined;
+		this.dispose();
+		await exited;
 	}
 
 	// Used only by a dedicated Codex app-server process. Both protocols use JSON-RPC over stdio.
-	async readCodexQuota(version: string): Promise<AccountQuota | undefined> {
-		this.#codexQuotaProbe = true;
+	async #initializeAppServer(version: string) {
+		this.#codexAppServer = true;
 		await this.#request('initialize', { clientInfo: { name: 'otrion', title: 'Otrion', version } }, 5000);
 		this.#write({ method: 'initialized' });
+	}
+
+	async setCodexPluginEnabled(version: string, plugin: string, enabled: boolean) {
+		if (!/^[\w.-]+@[\w.-]+$/.test(plugin)) { throw new Error('Invalid Codex plugin ID.'); }
+		await this.#initializeAppServer(version);
+		await this.#request('config/value/write', { keyPath: 'plugins."' + plugin + '".enabled', value: enabled, mergeStrategy: 'upsert' }, 8000);
+	}
+
+	async readCodexQuota(version: string): Promise<AccountQuota | undefined> {
+		await this.#initializeAppServer(version);
 		const { account } = await this.#request('account/read', { refreshToken: false }, 5000);
 		if (!account?.type.startsWith('chatgpt')) { return undefined; }
 		const result = await this.#request('account/rateLimits/read', {}, 8000);
@@ -225,16 +267,37 @@ export class AcpClient {
 		} while (cursor);
 	}
 
-	async initialize(cwd: string, version: string, previousId?: string) {
+	async manage(action: 'fork' | 'title' | 'delete', cwd: string, title?: string) {
+		const sessionId = this.#sessionId;
+		if (!sessionId || !this.features[action]) { throw new Error('Session action unavailable.'); }
+		if (action === 'title') { await this.#request('session/set_title', { sessionId, title }, 30_000); }
+		if (action === 'delete') { await this.#request('session/delete', { sessionId }, 30_000); }
+		if (action === 'fork') {
+			const result = await this.#request('session/fork', { sessionId, cwd, ...this.#resources }, 60_000);
+			if (!result.sessionId || typeof result.sessionId !== 'string' || result.sessionId === sessionId) { throw new Error('Invalid fork session ID.'); }
+			// Codex keeps the fork's writer lock even after session/close. The original tab reconnects on selection.
+			if (this.id === 'codex' || !this.#canClose) { await this.shutdown(); }
+			else { await this.#request('session/close', { sessionId: result.sessionId }, 10_000); }
+			return result.sessionId;
+		}
+		return undefined;
+	}
+
+	async initialize(cwd: string, version: string, previousId?: string, resources: SessionResources = {}) {
 		const { agentCapabilities: capabilities } = await this.#initialize(version);
 		if (previousId && !capabilities?.loadSession) {
 			throw new Error('This adapter cannot resume archived sessions. Start a new tab to continue.');
 		}
 		// session/load replays messages before the response arrives.
+		this.#canClose = !!capabilities?.sessionCapabilities?.close;
+		this.#resources = {
+			mcpServers: resources.mcpServers?.filter(server => Object.hasOwn(server, 'command') || this.features.http) ?? [],
+			...(this.features.directories && resources.additionalDirectories?.length ? { additionalDirectories: resources.additionalDirectories } : {}),
+		};
 		this.#sessionId = previousId;
 		const session = previousId
-			? await this.#request('session/load', { sessionId: previousId, cwd, mcpServers: [] }, 60_000)
-			: await this.#request('session/new', { cwd, mcpServers: [] }, 60_000);
+			? await this.#request('session/load', { sessionId: previousId, cwd, ...this.#resources }, 60_000)
+			: await this.#request('session/new', { cwd, ...this.#resources }, 60_000);
 		const sessionId = previousId ?? session?.sessionId;
 		if (typeof sessionId !== 'string' || !sessionId) {
 			throw new Error('ACP agent did not return a session ID.');
@@ -317,6 +380,7 @@ export class AcpClient {
 	}
 
 	cancel() {
+		this.requests.cancel();
 		if (!this.#closed && this.#sessionId) {
 			this.#write({ method: 'session/cancel', params: { sessionId: this.#sessionId } });
 		}
@@ -327,6 +391,7 @@ export class AcpClient {
 			return;
 		}
 		this.#closed = true;
+		this.requests.cancel();
 		this.#lines.close();
 		this.#process.stdin.end();
 		this.#process.kill();
@@ -339,6 +404,7 @@ export class AcpClient {
 	}
 
 	#write(message: object) {
+		if (this.#closed) { return; }
 		this.#process.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 	}
 
@@ -366,23 +432,38 @@ export class AcpClient {
 			return;
 		}
 		// Codex app-server omits the JSON-RPC version on its stdio responses.
-		if (message?.jsonrpc !== '2.0' && !(this.#codexQuotaProbe && message && message.jsonrpc === undefined && typeof message.id === 'number' && !message.method)) {
+		if (message?.jsonrpc !== '2.0' && !(this.#codexAppServer && message && message.jsonrpc === undefined && typeof message.id === 'number' && !message.method)) {
 			return;
 		}
 		if (typeof message.method === 'string') {
 			if (message.id !== undefined) {
-				if (message.method === 'session/request_permission') {
-					if (message.params?.sessionId === this.#sessionId) {
-						this.#onUpdate({ sessionUpdate: 'notice', title: 'Tool permission declined', description: message.params.toolCall?.title });
-					}
-					this.#write({ id: message.id, result: { outcome: { outcome: 'cancelled' } } });
+				const permission = message.method === 'session/request_permission';
+				if (permission || message.method === 'elicitation/create') {
+					const params = message.params ?? {};
+					const child = this.#children.get(params.sessionId);
+					const known = typeof params.sessionId === 'string' ? params.sessionId === this.#sessionId || !!child
+						: !permission && this.#pending.has(params.requestId);
+					this.requests.add(message.id, permission, params, !!this.onRequest && known, child);
 				} else {
 					this.#write({ id: message.id, error: { code: -32601, message: 'Client method not supported' } });
 				}
+			} else if (message.method === '$/cancel_request' && message.params?.requestId !== undefined) {
+				this.requests.cancel({ id: message.params.requestId });
 			} else if (message.method === 'session/update' && typeof message.params?.sessionId === 'string' && message.params.update) {
 				const { sessionId, update } = message.params;
-				if (sessionId === this.#sessionId) {
-					this.#update(update);
+				const child = this.#children.has(sessionId);
+				if (sessionId === this.#sessionId || child) {
+					if (update.sessionUpdate === 'subagent_update') {
+						const id = update.sessionId;
+						if (typeof id !== 'string' || !id || id === this.#sessionId || id === sessionId) { return; }
+						this.#children.set(id, typeof update.title === 'string' && update.title || this.#children.get(id) || id);
+						if (update.state?.state === 'idle') { this.requests.cancel({ sessionId: id }); }
+						this.#onUpdate({ ...update, parentId: child ? sessionId : undefined });
+					} else if (child) {
+						this.#onUpdate({ ...update, childId: sessionId });
+					} else {
+						this.#update(update);
+					}
 				} else if (!this.#sessionId && (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update' || update.sessionUpdate === 'available_commands_update' || update.sessionUpdate === 'notice')) {
 					const updates = this.#initialUpdates.get(sessionId) ?? [];
 					updates.push(update);
@@ -394,6 +475,7 @@ export class AcpClient {
 		const pending = this.#pending.get(message.id);
 		if (pending) {
 			this.#pending.delete(message.id);
+			this.requests.cancel({ requestId: message.id });
 			clearTimeout(pending.timer);
 			if (message.error) {
 				const hint = message.error.code === -32000 ? ' Check the authentication settings for ' + agents[this.id].name + ' in Otrion Settings.' : '';

@@ -117,6 +117,21 @@
 					"scope": "machine",
 					"description": "Antigravity and Grok Build when they are enabled in Otrion Settings on this host."
 				},
+				"otrion.chat.stdioMcpServers": {
+					"type": "object",
+					"scope": "machine",
+					"default": {},
+					"additionalProperties": {
+						"type": "object",
+						"required": ["command"],
+						"additionalProperties": false,
+						"properties": {
+							"command": { "type": "string", "minLength": 1 },
+							"args": { "type": "array", "items": { "type": "string" } }
+						}
+					},
+					"markdownDescription": "Trusted MCP programs on this host, keyed by server name. Use an absolute executable path and optional arguments. Select a server in **+ → Plugins → Add MCP Server** to run it with that conversation."
+				},
 				"otrion.chat.usageProviders": {
 					"type": "object",
 					"additionalProperties": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },

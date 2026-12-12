@@ -8,6 +8,9 @@ import { AcpClient, AuthenticationRequired, type PromptPart, type SessionUpdate 
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
 import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
+import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
+import { installedTools } from './agentPlugins';
+import { sessionActions, sessionMenuModel, resolveResources, type SessionAction, type SessionAccess, type SessionChange } from './sessionActions';
 import { reviewEdit } from './editReview';
 
 class AgentSetupError extends Error {}
@@ -73,6 +76,8 @@ interface QueuedMessage {
 }
 
 export interface SessionRecord {
+	localTitle?: string;
+	resources?: SessionAccess;
 	updatedAt?: string;
 	queue?: QueuedMessage[];
 	options?: Record<string, string | boolean>;
@@ -104,9 +109,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	const selected = record.agent;
 	record.pendingFirstPrompt ??= !!record.ordinal && !record.messages.length && !record.title;
 	let client: AcpClient | undefined;
+	let native: NativeCommand | undefined;
 	let authRevision = 0;
 	let connectedRevision = -1;
 	let sessionReady = false;
+	let folderKey = randomUUID();
 	let turn: Turn | undefined;
 	const messages = record.messages;
 	const queue = record.queue ??= [];
@@ -147,7 +154,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function metadata() {
-		return { options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
+		return { decision: client?.requests.current, options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
+			folderKey: sessionReady && client && !client.closed ? folderKey : undefined,
+			canAddFolder: !!client?.features.directories, workingFolders: record.resources?.additionalDirectories ?? [],
 			workspace: record.cwd ? basename(record.cwd) : vscode.workspace.workspaceFolders?.[0]?.name, cwd: sessionDirectory() };
 	}
 
@@ -205,6 +214,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	function disconnect() {
 		sessionReady = false;
+		folderKey = randomUUID();
+		menu = undefined;
+		native = undefined;
 		client?.dispose();
 		client = undefined;
 		options = [];
@@ -212,7 +224,13 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function onUpdate(name: string, update: SessionUpdate) {
-		if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+		if (update.childId || update.sessionUpdate === 'subagent_update') {
+			const index = applyTranscriptUpdate(messages, name, update);
+			if (index !== undefined) {
+				publishRow(index);
+				if (!turn) { changed(); }
+			}
+		} else if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
 			commands = update.availableCommands.filter(command => typeof command?.name === 'string');
 			publishMetadata();
 		} else if (update.sessionUpdate === 'config_option_update') {
@@ -266,12 +284,25 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			}
 			if (replay && applyTranscriptUpdate(replay, agents[id].name, update) !== undefined) { return; }
 			onUpdate(agents[id].name, update);
-		}, () => { if (!disposed && client === session) { publishMetadata(); } });
+		}, () => { if (!disposed && client === session) { publishMetadata(); } },
+		receipt => {
+			if (disposed || client !== session) { return; }
+			if (receipt) {
+				// Keep only the outcome in history, never the request payload or form values.
+				(replay ?? messages).push({ kind: 'decision', role: agents[id].name, text: receipt });
+			}
+			snapshot();
+		});
+		if (launch) {
+			const extra = command.args.slice(launch.args.length);
+			// The Antigravity clean command cannot select an ACP-only API key profile.
+			if (!extra.length) { native = { command: command.command, args: launch.baseArgs, env: command.env, terminalEnv: launch.env }; }
+		}
 		client = session;
 		connectedRevision = revision;
 		try {
 			const isNew = !previousId;
-			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId);
+			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId, resolveResources(record.resources));
 			record.pendingFirstPrompt = isNew;
 			record.cwd = cwd;
 			const preferences = record.options ?? (isNew ? context.globalState.get<Record<string, string | boolean>>(preferenceKey, {}) : {});
@@ -300,6 +331,89 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		} catch (error) {
 			disconnect();
 			throw error;
+		}
+	}
+
+	let menu: { key: string; state: string; servers?: AgentServer[] } | undefined;
+	async function manage(request: string, item: SessionAction | undefined, canDelete: () => boolean, apply: (change: SessionChange) => void, includeServers = false) {
+		const reply = (data: object) => emit({ type: 'sessionActionResult', tabId: record.id, request, ...data });
+		if (messages.some(row => row.kind === 'subagent' && (row.status === 'in_progress' || row.status === 'requires_action')) && client && !client.closed) {
+			reply({ error: 'Wait for running subagents before changing this session.' });
+			return;
+		}
+		if (turn || configuring || disposed || !allowed(selected) || !vscode.workspace.isTrusted) {
+			reply({ error: 'Session actions are unavailable right now.' });
+			return;
+		}
+		configuring = true;
+		pendingConfigurations++;
+		const run = async () => {
+			const session = await connect(selected);
+			const current = () => !disposed && !session.closed && session === client && authRevision === connectedRevision
+				&& vscode.workspace.isTrusted && allowed(selected) && !turn && !session.requests.current;
+			if (!current()) { throw new Error('The session is no longer available.'); }
+			const model = sessionMenuModel(record, session, native);
+			const state = JSON.stringify(model);
+			const previousMenu = menu;
+			menu = undefined;
+			if (!item) {
+				menu = { key: randomUUID(), state };
+				const { key } = menu;
+				reply({ model, key });
+				if (includeServers) {
+					const read = native && record.cwd ? installedTools(selected, native, record.cwd)
+						: Promise.resolve({ entries: [], warning: 'This CLI profile cannot list plugins.' });
+					void read.then(({ entries, warning }) => {
+						if (menu?.key !== key || !current()) { return; }
+						menu.servers = entries.flatMap(entry => entry.servers ?? []);
+						emit({ type: 'installedTools', tabId: record.id, key, entries, warning });
+					});
+				}
+				return;
+			}
+			// The composer exposes only folder actions. Other operations still require the explicit menu.
+			if (item.action === 'folder' || item.action === 'removeFolder') {
+				if (item.key !== folderKey) { throw new Error('The working folders changed. Reopen the menu.'); }
+				folderKey = randomUUID();
+			} else if (!previousMenu || previousMenu.key !== item.key || previousMenu.state !== state) {
+				throw new Error('This session changed. Reopen the menu to refresh the available actions.');
+			}
+			if (item.action === 'toggleServer') {
+				const server = previousMenu?.servers?.find(entry => entry.name === item.value);
+				if (!includeServers || item.confirmed !== true || !native || !record.cwd || !server) { throw new Error('Reopen Plugins and confirm the change.'); }
+				await toggleServer(selected, native, record.cwd, server);
+				return;
+			}
+			const previous = record.resources;
+			const change = await sessionActions(record, session, native, current, canDelete, item);
+			if (!change || disposed) { return; }
+			if (change.action === 'reconnect') {
+				try {
+					await session.shutdown();
+					disconnect();
+					await connect(selected);
+					status = '';
+					connectionIssue = undefined;
+				} catch (error) {
+					record.resources = previous;
+					throw error;
+				}
+			} else { apply(change); }
+		};
+		configuration = run().then(() => {
+			if (item) { reply({ done: true }); }
+		}).catch(error => {
+			if (!disposed) { reply({ error: error.message }); }
+		}).finally(() => {
+			if (--pendingConfigurations === 0) { configuring = false; }
+			if (!disposed) { snapshot(); }
+		});
+		await configuration;
+	}
+
+	function answer(key: string, action: string, values: unknown) {
+		if (!disposed && !turn?.cancelled && allowed(selected) && vscode.workspace.isTrusted) {
+			client?.requests.answer(key, action, values);
 		}
 	}
 
@@ -445,7 +559,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	async function send(input: unknown, queuedId?: string) {
 		// Messages sent while an option change is applied use the new option.
 		while (configuring && !disposed) { await configuration; }
-		if (disposed || !allowed(selected) || !vscode.workspace.isTrusted || !Array.isArray(input)) {
+		if (disposed) { return; }
+		if (!allowed(selected) || !vscode.workspace.isTrusted || !Array.isArray(input)) {
 			snapshot();
 			return;
 		}
@@ -463,6 +578,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const id = selected;
 		let advance = false;
 		const active: Turn = { activity: client && !client.closed ? 'Working' : 'Connecting', cancelled: false, prompting: false, start: messages.length };
+		menu = undefined;
 		turn = active;
 		connectionIssue = undefined;
 		messages.push(pendingMessage);
@@ -509,7 +625,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			if (active.cancelled || !client || client.closed) {
 				for (let index = active.start; index < messages.length; index++) {
 					const row = messages[index];
-					if (row.kind === 'tool' && (row.status === 'pending' || row.status === 'in_progress')) {
+					if ((row.kind === 'tool' || row.kind === 'subagent') && (row.status === 'pending' || row.status === 'in_progress')) {
 						row.status = active.cancelled ? 'cancelled' : 'ended';
 						dirtyRows.add(index);
 					}
@@ -644,5 +760,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
-		retrySetup, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
+		get awaitingInput() { return !!client?.requests.current; },
+		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

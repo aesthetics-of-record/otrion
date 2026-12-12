@@ -10,7 +10,7 @@ import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
 import { chatHtml } from './chatHtml';
 import { createSession, type SessionRecord } from './chatSession';
-import { lineFragment, mentionName, type ChatMessage, type MessagePart } from './transcript';
+import { firstPrompt, lineFragment, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { TranscriptStore } from './transcriptStore';
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
@@ -59,10 +59,6 @@ async function retireAgentSettings(context: vscode.ExtensionContext, store: Agen
 		await store.removeRetired();
 		await context.globalState.update(key, true);
 	}
-}
-
-function firstPrompt(messages: readonly ChatMessage[]) {
-	return messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || undefined;
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -240,7 +236,8 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 
 	function title(record: SessionRecord) {
-		return record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
+		const name = record.localTitle || record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
+		return tabs.get(record.id)?.awaitingInput ? vscode.l10n.t('Needs input · {0}', name) : name;
 	}
 	function hasTranscript(record: SessionRecord) {
 		return record.messages.length > 0 || unloaded.has(record.id);
@@ -274,7 +271,7 @@ export function activate(context: vscode.ExtensionContext) {
 	function historyItems(source: SessionHistory) {
 		const known = new Map([...records.values()].filter(record => record.remoteId).map(record => [record.agent + '/' + record.remoteId, record]));
 		const items = [...source.entries].filter(([, info]) => enabledAgents.has(info.agent)).map(([id, info]) => ({
-			id, label: info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
+			id, label: known.get(id)?.localTitle || info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
 			cwd: info.cwd, updatedAt: known.get(id)?.pendingFirstPrompt ? undefined : known.get(id)?.updatedAt ?? info.updatedAt, active: known.get(id)?.id === active
 		}));
 		if (vscode.workspace.isTrusted) {
@@ -472,6 +469,46 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (!tab) { return; }
 			switch (message?.type) {
+				case 'agentAnswer':
+					tab.answer(message.key, message.action, message.values);
+					break;
+				case 'openPlugins':
+					void vscode.commands.executeCommand('otrion.settings.open', { plugins: records.get(current)?.agent, name: message.name });
+					break;
+				case 'sessionActions': {
+					const record = records.get(current)!;
+					void tab.manage(message.request, message.item, () => isSaved(current), change => {
+						if (tabs.get(current) !== tab) { return; }
+						const key = record.agent + '/' + record.remoteId;
+						for (const source of [history, sidebar, recent]) {
+							source.cancel();
+							const info = source.entries.get(key);
+							if (change.action === 'delete') { source.entries.delete(key); }
+							if (info && change.action === 'title' && record.title) { info.title = record.title; }
+						}
+						if (change.action === 'fork') {
+							const fork: SessionRecord = { id: randomUUID(), agent: record.agent, remoteId: change.id, cwd: record.cwd,
+								updatedAt: new Date().toISOString(), messages: [], resources: record.resources };
+							mount(fork);
+							open(fork.id);
+							if (editorId) { void vscode.commands.executeCommand('otrion.chat.focus'); }
+						} else if (change.action === 'delete') {
+							editors.get(current)?.dispose();
+							editors.delete(current);
+							tab.dispose();
+							tabs.delete(current);
+							drafts.delete(current);
+							records.delete(current);
+							unloaded.delete(current);
+							transcripts.update(current, []);
+							void view?.webview.postMessage({ type: 'forgetDraft', tabId: current });
+							if (active === current) { showRemaining(); }
+						}
+						save();
+						void view?.webview.postMessage({ type: 'dismissHistory' });
+					}, message.panel === 'plugins');
+					break;
+				}
 				case 'previewImages':
 					void vscode.commands.executeCommand('workbench.action.chat.openImageInCarousel', {
 						attachments: message.images, startIndex: message.startIndex
