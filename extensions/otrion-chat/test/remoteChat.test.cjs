@@ -302,6 +302,22 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 		assert.equal(isAgent('gemini'), false);
 		assert.equal(allowed('grok'), false);
 		assert.deepEqual(Object.keys(agents).filter(supportsKey).sort(), ['antigravity', 'claude', 'codex', 'grok']);
+		const versionProbe = path.join(bin, 'versions.cjs');
+		await fs.writeFile(versionProbe, `const versions = {
+			'cli -V': 'codex-cli 0.177.1-alpha.1', '--cli --version': '2.1.341 (Claude Code)',
+			'--version': process.env.TEST_VERSION_OUTPUT
+		}; console.log(versions[process.argv.slice(2).join(' ')]);`);
+		const probe = output => ({ command: process.execPath, baseArgs: [versionProbe], env: { TEST_VERSION_OUTPUT: output } });
+		assert.deepEqual(await Promise.all([
+			store.installedVersions('codex', probe('@agentclientprotocol/codex-acp 2.14.0')),
+			store.installedVersions('claude', { ...probe(), release: { version: '0.117.1' } }),
+			store.installedVersions('grok', probe('grok 2.0.15 (build metadata)')),
+			store.installedVersions('antigravity', { ...probe(), release: { version: '1.5.27' } }),
+			store.installedVersions('antigravity', probe('unknown')),
+		]), [
+			{ cli: '0.177.1-alpha.1', adapter: '2.14.0' }, { cli: '2.1.341', adapter: '0.117.1' },
+			{ cli: '2.0.15' }, { cli: '1.5.27' }, { cli: undefined },
+		]);
 		const retiring = path.join(root, 'retiring');
 		const installs = ['cursor-2026.11.19-f005e9d', 'cline-3.0.74', 'pi-0.0.34-1.6.0', 'grok-1.0.93', 'grok-2.0.15', 'grok-api-key', 'grok-install-a1', 'codex-2.7.0', 'claude-0.108.0'];
 		await Promise.all(installs.map(name => fs.mkdir(path.join(retiring, name), { recursive: true })));

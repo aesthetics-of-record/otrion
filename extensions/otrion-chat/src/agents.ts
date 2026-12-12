@@ -322,6 +322,26 @@ export class AgentStore {
 		return base;
 	}
 
+	async installedVersions(id: AgentId, launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
+		const readVersion = async (...args: string[]) => {
+			if (!vscode.workspace.isTrusted) { return undefined; }
+			try {
+				const { stdout } = await promisify(execFile)(launch.command, [...launch.baseArgs, ...args], {
+					cwd: homedir(), env: { ...process.env, ...launch.env }, timeout: 5000, maxBuffer: 65536, windowsHide: true,
+				});
+				return stdout.trim().match(/^(?:[^\s]+\s+)?v?(?<version>\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)(?=\s|$)/)?.groups?.version;
+			} catch { return undefined; }
+		};
+		const installed = launch.release?.version;
+		if (!originalAgent(id)) { return { cli: installed ?? await readVersion('--version') }; }
+		// codex-acp handles --version itself, even after "cli". -V reaches the selected Codex binary.
+		const [cli, adapter] = await Promise.all([
+			id === 'codex' ? readVersion('cli', '-V') : readVersion('--cli', '--version'),
+			installed ?? readVersion('--version'),
+		]);
+		return { cli, adapter };
+	}
+
 	private async authCommand(id: AgentId, launch: NonNullable<Awaited<ReturnType<AgentStore['launch']>>>) {
 		if (id === 'claude') { return { command: launch.command, args: [...launch.args, '--cli', 'auth'] }; }
 		if (launch.args.length) {
