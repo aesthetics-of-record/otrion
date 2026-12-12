@@ -22,10 +22,10 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 
 	async function showVersion(current: vscode.WebviewPanel, id: AgentId, installed: AgentVersion, force = false) {
 		let target: string | undefined;
-		let label = installed.version;
+		let label = '';
 		try {
 			const next = await store.availableUpdate(id, installed, force);
-			if (next) { target = next.version; label += ' → ' + next.version; }
+			if (next) { target = next.version; label = ' → ' + next.version; }
 		} catch { label += ' · Update check unavailable'; }
 		if (current === panel) {
 			await current.webview.postMessage({ agentUpdate: { id, installed: installed.version, label, target } });
@@ -67,9 +67,19 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			const missingRuntime = 'Install Node.js and restart Otrion.';
 			const missing = setting && setting !== agents[id].binary ? 'Check the configured executable: ' + setting : installed ? missingRuntime : 'Not installed';
 			const choice = await store.authChoice(id);
-			const auth = choice.mode === 'cli' && launch && allowed(id) ? await store.authStatus(id, launch) : undefined;
+			const [auth, versions] = await Promise.all([
+				choice.mode === 'cli' && launch && allowed(id) ? store.authStatus(id, launch) : undefined,
+				launch ? store.installedVersions(id, launch) : undefined,
+			]);
+			const labels: string[] = [];
+			if (versions) {
+				labels.push(versions.cli ? vscode.l10n.t('CLI {0}', versions.cli) : vscode.l10n.t('CLI version unavailable'));
+				if (agents[id].npm) {
+					labels.push(versions.adapter ? vscode.l10n.t('ACP adapter {0}', versions.adapter) : vscode.l10n.t('ACP adapter version unavailable'));
+				}
+			}
 			const authenticated = auth === 'Signed in' || auth === 'CLI API key';
-			return { id, release: launch?.release, version: launch?.release?.version, versionLabel: launch?.release?.version, trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
+			return { id, release: launch?.release, version: launch?.release?.version, versionLabel: labels.join(' · '), trusted: vscode.workspace.isTrusted, auth, authenticated, ...choice, installed, source: launch?.source, availability: launch?.source ?? missing, installIssue: installIssue(id), allowed: allowed(id), installing: installing.has(id), percent: installing.get(id), signingIn: changingAuth.has(id) || loginTerminals.has(id), error: errors.get(id) };
 		}));
 		if (panel === current && currentPage === 'agents' && sequence === revision) {
 			for (const row of rows) {
@@ -220,7 +230,7 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 				<div class="agent-info">
 					<h3 id="${id}-name">${agent.name}</h3><p class="agent-description" title="${agent.description}">${agent.description}</p><span class="auth" role="status"></span>
 					<small class="install-progress" role="status" hidden></small>
-					<div class="agent-release" hidden><span class="release-label"></span> <button class="auth-action" data-action="update" hidden>Update</button></div>
+					<div class="agent-release" hidden><span class="version-label"></span><span class="release-label"></span> <button class="auth-action" data-action="update" hidden>Update</button></div>
 				</div>
 				<button class="primary" disabled>Checking…</button>
 				<span class="enabled" hidden>Enabled</span>

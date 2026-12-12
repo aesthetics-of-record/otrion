@@ -103,10 +103,11 @@
 			const update = section.querySelector<HTMLButtonElement>('[data-action="update"]')!;
 			const release = section.querySelector<HTMLElement>('.agent-release')!;
 			release.hidden = !row.version && row.source !== 'External installation';
+			release.querySelector('.version-label')!.textContent = row.versionLabel;
 			if (section.dataset.version !== (row.version ?? '') || !row.version) {
 				section.dataset.version = row.version ?? '';
 				update.hidden = true;
-				release.querySelector('.release-label')!.textContent = row.versionLabel ?? 'Updated by your external installer';
+				release.querySelector('.release-label')!.textContent = row.source === 'External installation' ? ' · Updated by your external installer' : '';
 			}
 			update.disabled = row.installing || !row.trusted;
 			update.textContent = row.installing ? 'Updating…' : 'Update';
