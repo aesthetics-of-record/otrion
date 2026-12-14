@@ -12,7 +12,7 @@ const { test } = require('node:test');
 const extension = path.resolve(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'));
 const { TeamServer } = require(path.join(extension, 'out', 'teamServer.js'));
 
-async function initialize(spec) {
+async function initialize(spec, call) {
 	const child = spawn(spec.command, spec.args, {
 		env: { ...process.env, ...Object.fromEntries(spec.env.map(({ name, value }) => [name, value])) },
 		timeout: 10_000,
@@ -21,8 +21,8 @@ async function initialize(spec) {
 	let stderr = '';
 	child.stderr.on('data', chunk => { stderr += chunk; });
 	const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-	async function request(id, method) {
-		child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params: {} }) + '\n');
+	async function request(id, method, params = {}) {
+		child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
 		const { value, done } = await replies.next();
 		assert.ok(!done, `MCP server closed before replying to ${method}`);
 		return JSON.parse(value).result;
@@ -30,7 +30,7 @@ async function initialize(spec) {
 	try {
 		const { instructions } = await request(0, 'initialize');
 		const { tools } = await request(1, 'tools/list');
-		return { instructions, tools };
+		return { instructions, tools, result: call && await request(2, 'tools/call', call) };
 	} finally {
 		child.stdin.end();
 		const [status] = await closed;
@@ -38,9 +38,9 @@ async function initialize(spec) {
 	}
 }
 
-async function createServer(t) {
+async function createServer(t, handler = async () => '') {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-team-mcp-'));
-	const server = new TeamServer(directory, async () => '');
+	const server = new TeamServer(directory, handler);
 	t.after(async () => {
 		server.dispose();
 		await fs.rm(directory, { recursive: true, force: true });
@@ -63,6 +63,26 @@ test('MCP initialization gives each session its own instructions and advertises 
 	// Old address files provide no brief. The same launch spec should still work after a reload.
 	await server.tools('worker-1', []);
 	assert.match((await initialize(worker)).instructions, /coordinate with teammates/);
+});
+
+test('Delegate always carries the team rules and only conductors can list or invoke changes', async t => {
+	const calls = [];
+	const summary = 'Changes detected by Otrion\nfile.ts\n\ndiff --git a/file.ts b/file.ts';
+	const server = await createServer(t, async (session, tool, input) => {
+		calls.push([session, tool, input]);
+		return summary;
+	});
+	const call = { name: 'changes', arguments: { member: 'worker-1' } };
+	const conductor = await initialize(await server.tools('conductor', ['worker', 'reviewer']), call);
+	const worker = await initialize(await server.tools('worker-1', []), call);
+	const rules = conductor.tools.find(tool => tool.name === 'delegate').description;
+	assert.match(rules, /cannot see this chat.*complete instructions.*files.*\[\].*read-only work/);
+	assert.match(rules, /End your turn after delegating.*batch.*"each".*changes to verify/);
+	assert.deepEqual(conductor.tools.find(tool => tool.name === 'changes').inputSchema.required, ['member']);
+	assert.deepEqual(conductor.result, { content: [{ type: 'text', text: summary }], isError: false });
+	assert.deepEqual(worker.tools.map(tool => tool.name), ['message', 'status']);
+	assert.equal(worker.result.isError, true);
+	assert.deepEqual(calls, [['conductor', 'changes', call.arguments]]);
 });
 
 test('The private session file remains bounded even when instructions expand during JSON encoding', async t => {

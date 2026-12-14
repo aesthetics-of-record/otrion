@@ -4,8 +4,18 @@ import { isAbsolute, relative, sep } from 'node:path';
 import * as vscode from 'vscode';
 import type { SessionRecord } from './chatSession';
 import { reviewPatch } from './editReview';
+import { cachedGitState, gitState, type GitState } from './gitState';
 import { memberFiles } from './orchestration';
 import { applyWorktree, createWorktree, discardWorktree, sharedDiff, validateWorktree, worktreeDiff } from './teamWorktrees';
+
+const maximumChanges = 30_000;
+const shortened = '\n… (diff shortened)';
+
+function observedEdits(files: string[]) {
+	const shown = files.slice(0, 12).map(file => file.length > 120 ? file.slice(0, 119) + '…' : file);
+	if (files.length > shown.length) { shown.push('… and ' + (files.length - shown.length) + ' more'); }
+	return 'Changes detected by Otrion\nObserved edits: ' + (shown.join(', ') || 'none') + '\n';
+}
 
 /** One checkout can be used by successive attempts and by reviewers. Only its current worker owns it. */
 export class TeamWorkspace {
@@ -18,6 +28,60 @@ export class TeamWorkspace {
 		private readonly busy: (id: string) => boolean,
 		private readonly suspend: (id: string) => void,
 	) {}
+
+	async gitState(conductor: string): Promise<GitState> {
+		const cwd = this.records.get(conductor)?.cwd;
+		if (!cwd || !vscode.workspace.isTrusted) { return { kind: 'unavailable', reason: 'No trusted working folder.' }; }
+		return gitState(cwd, true);
+	}
+
+	async canIsolate(conductor: string): Promise<boolean> {
+		return (await this.gitState(conductor)).kind === 'repo';
+	}
+
+	canDiff(record: SessionRecord): boolean {
+		const member = record.member;
+		if (member?.role !== 'worker' || !vscode.workspace.isTrusted) { return false; }
+		const cwd = this.records.get(member.parent)?.cwd;
+		return !!cwd && cachedGitState(cwd)?.kind === 'repo' && (!!member.worktree || (!member.isolated && !!memberFiles(member)?.length));
+	}
+
+	/** Keep agent observations distinct from Git's comparison of the whole assignment scope. */
+	async changes(session: string, includeDiff: boolean): Promise<string> {
+		const member = this.records.get(session)?.member;
+		if (member?.role !== 'worker') { throw new Error('Choose an existing worker.'); }
+		const observed = member.observedFiles ?? [];
+		const summary = observedEdits(observed);
+		const cwd = this.records.get(member.parent)?.cwd;
+		if (!cwd || !await this.canIsolate(member.parent)) {
+			return summary + 'Line counts unavailable. A Git repository with a commit is required.';
+		}
+		const tree = member.worktree;
+		const files = memberFiles(member);
+		const format = includeDiff ? 'changes' : 'summary';
+		let label: string;
+		let diff: string;
+		try {
+			if (tree) {
+				label = 'Isolated worktree vs base';
+				diff = await worktreeDiff(tree, format, cwd);
+			} else {
+				if (member.isolated) { return summary + 'Line counts unavailable. The isolated worktree is unavailable.'; }
+				if (!files?.length) { return summary + 'Line counts unavailable. No declared or observed files.'; }
+				const paths = new Set(observed.map(path => path.toLowerCase()));
+				const peers = this.members(member.parent).flatMap(({ member: other }) =>
+					other && other !== member && !other.isolated && other.observedFiles?.some(path => paths.has(path.toLowerCase())) ? [other.name] : []);
+				label = 'Shared workspace vs HEAD (may include pre-existing edits or edits by other members' +
+					(peers.length ? '. Same files touched by ' + peers.join(', ') : '') + ')';
+				diff = await sharedDiff(cwd, files, format, observed);
+			}
+		} catch {
+			// An oversized change or a removed checkout must never prevent report delivery.
+			return summary + 'Line counts unavailable. Otrion could not read the Git diff.';
+		}
+		const result = summary + label + ': ' + (diff.trimStart() || '0 files changed.');
+		return result.length > maximumChanges ? result.slice(0, maximumChanges - shortened.length) + shortened : result;
+	}
 
 	unavailable(record: SessionRecord): string | undefined {
 		const member = record.member;
@@ -84,14 +148,22 @@ export class TeamWorkspace {
 		const cwd = this.records.get(member.parent)?.cwd;
 		if (!cwd) { return; }
 		const tree = member.worktree;
-		if (tree) { await validateWorktree(tree, cwd); }
 		if (action === 'diff') {
-			const content = tree ? await worktreeDiff(tree) : await sharedDiff(cwd, memberFiles(member) ?? []);
+			if (!await this.canIsolate(member.parent)) {
+				void vscode.window.showInformationMessage('Viewing changes requires a Git repository with a commit.');
+				return;
+			}
+			if (!this.canDiff(record)) {
+				void vscode.window.showInformationMessage('This task has no files available to compare.');
+				return;
+			}
+			const content = tree ? await worktreeDiff(tree, 'preview', cwd) : await sharedDiff(cwd, memberFiles(member) ?? [], 'preview', member.observedFiles);
 			if (!content.trim()) { void vscode.window.showInformationMessage('No changes to show.'); return; }
 			await reviewPatch(member.name, content, !!tree);
 			return;
 		}
 		if (!tree) { return; }
+		await validateWorktree(tree, cwd);
 		if (action === 'open') {
 			await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(tree.cwd), { forceNewWindow: true });
 			return;

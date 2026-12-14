@@ -109,10 +109,15 @@ try {
 			}
 			window.postMessage({ type: 'team', tabId: '0', team });
 		};
+		const cwd = '/workspace/feature';
+		window.updateGit = (git, canInit = true) => {
+			window.postMessage({ type: 'team', tabId: '0', team: { ...team, cwd, git } });
+			window.postMessage({ type: 'gitState', tabId: '0', cwd, git, canInit });
+		};
 		window.openSession = tabId => {
 			window.postMessage({ type: 'team', tabId, team });
 			window.postMessage({
-				type: 'state', tabId, agentName: 'Claude Code', selected: 'claude', allowed: true, trusted: true, options: [],
+				type: 'state', tabId, cwd, agentName: 'Claude Code', selected: 'claude', allowed: true, trusted: true, options: [],
 				rowCount: 1, transcript: { full: true, version: 1, messages: [{ role: 'You', text: 'Build a new authentication flow.' }] },
 			});
 		};
@@ -203,8 +208,85 @@ try {
 	await check('team-light', '#team-members');
 	await page.keyboard.press('Escape');
 	assert.equal(await row(2).locator('.task-details').isVisible(), false);
+
+	await page.evaluate(() => openSession('0'));
+	await page.locator('[aria-current=true].task-open').filter({ hasText: 'Conductor' }).waitFor();
+	const git = page.locator('#git');
+	const tooltip = page.locator('#git-panel');
+	const teamGit = page.locator('#team-git');
+	const states = [
+		[{ kind: 'repo', root: '/workspace/feature', branch: 'main' }, 'Git: main · /workspace/feature'],
+		[{ kind: 'no-commit' }, 'Git repository has no commits'],
+		[{ kind: 'unavailable', reason: 'Git timed out.' }, 'Git is unavailable'],
+		[{ kind: 'none' }, 'Git is off for this folder'],
+	];
+	const sendBox = await page.locator('#send').boundingBox();
+	for (const mode of ['dark', 'light']) {
+		await theme(mode);
+		for (const [state, title] of states) {
+			await page.evaluate(value => updateGit(value), state);
+			await page.locator('#git[data-kind="' + state.kind + '"]').waitFor();
+			assert.deepEqual(await page.locator('#send').boundingBox(), sendBox);
+			assert.equal(await git.getAttribute('aria-label'), title);
+			assert.equal(await git.getAttribute('aria-describedby'), 'git-panel');
+			assert.equal(await teamGit.isVisible(), state.kind !== 'repo');
+			await git.hover();
+			await page.locator('#git-panel[role=tooltip]').waitFor();
+			const text = await tooltip.textContent();
+			assert.ok(text.includes(title) && text.includes('/workspace/feature'));
+			if (state.reason) { assert.ok(text.includes(state.reason)); }
+			assert.equal(await page.locator('#git-actions').isVisible(), false);
+			await check('git-' + state.kind + '-' + mode, '#git-panel');
+			if (state.kind !== 'repo') {
+				await teamGit.hover();
+				await page.locator('#team-git-panel').waitFor();
+				assert.equal(await page.locator('#team-git-panel').textContent(), await page.locator('#git-details').textContent());
+			}
+		}
+	}
+	await page.mouse.move(0, 0);
+	await git.focus();
+	await tooltip.waitFor();
+	await page.keyboard.press('Enter');
+	await page.locator('#git-panel[role=dialog]').waitFor();
+	await check('git-actions', '#git-panel');
+	await page.locator('#git-refresh').click();
+	assert.deepEqual(await page.evaluate(() => calls.at(-1)), { type: 'refreshGit', tabId: '0' });
+	await page.keyboard.press('Escape');
+	assert.equal(await tooltip.isVisible(), false);
+	assert.equal(await git.evaluate(el => el === document.activeElement), true);
+	await git.click();
+	await page.locator('#git-init').click();
+	assert.deepEqual(await page.evaluate(() => calls.at(-1)), { type: 'initGit', tabId: '0' });
+	await page.evaluate(() => updateGit({ kind: 'none' }, false));
+	await git.click();
+	assert.equal(await page.locator('#git-init').isVisible(), false);
+	await page.keyboard.press('Escape');
+	assert.deepEqual(await page.evaluate(() => {
+		const workspace = '\n\n<otrion-team from="workspace">\nWorkspace: /project · Git: not a Git repository\n</otrion-team>';
+		const reminder = '\n\n<otrion-team role="conductor" reminder="true">\nRules\n</otrion-team>';
+		return [teamPrompt('Question' + workspace).text, ...['', reminder].map(rules =>
+			teamPrompt('<otrion-team-report>\nDone' + rules + workspace + '\n</otrion-team-report>').report)];
+	}), ['Question', 'Done', 'Done']);
 	await page.setViewportSize({ width: 230, height: 520 });
 	await theme('high-contrast');
+	await git.hover();
+	await tooltip.waitFor();
+	await check('git-narrow', '.controls');
+	const box = await tooltip.boundingBox();
+	assert.ok(box.x >= 0 && box.x + box.width <= 230 && box.y >= 0);
+	await page.keyboard.press('Escape');
+	await page.evaluate(() => {
+		window.postMessage({ type: 'gitState', tabId: '0', cwd: '/workspace/feature', git: { kind: 'repo', root: '/workspace/feature', branch: 'main' } });
+		window.postMessage({ type: 'gitState', tabId: '2', cwd: '/workspace/feature', git: { kind: 'unavailable' } });
+		window.postMessage({ type: 'gitState', tabId: '0', cwd: '/previous', git: { kind: 'none' } });
+	});
+	await page.locator('#git[data-kind=repo]').waitFor();
+	assert.equal(await teamGit.textContent(), 'No Git · shared');
+	await teamGit.focus();
+	await page.locator('#team-git-panel').waitFor();
+	await check('git-team-narrow', '#team-bar');
+	await page.keyboard.press('Escape');
 	await tree.evaluate(el => el.scrollTop = 0);
 	await check('team-narrow', '#team-members');
 	await page.evaluate(() => openSession('7'));
@@ -272,7 +354,7 @@ try {
 	assert.equal(saved.autoFix, true);
 	assert.equal(saved.isolation, 'auto');
 	assert.deepEqual(errors, []);
-	console.log('Otrion team sidebar and profile editor passed.');
+	console.log('Otrion team sidebar, Git indicators and profile editor passed.');
 } finally {
 	await browser.close();
 }

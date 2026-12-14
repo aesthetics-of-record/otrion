@@ -18,8 +18,11 @@ const reviewed = roles.includes('reviewer');
 const catalog = [
 	{
 		name: 'delegate',
-		description: 'Hands a task to a new team member' + (reviewed ? ': a worker that carries it out, or the reviewer that checks finished work' : ', a worker that carries it out')
-			+ '. Give complete instructions. Returns the member name. Work queues automatically. End your turn after delegating. Reports arrive when ready.',
+		description: 'Assign a task to a new ' + (reviewed ? 'worker or read-only reviewer' : 'worker') + ' and get the member name.'
+			+ ' Members cannot see this chat. Give complete instructions including the goal, constraints and expected report.'
+			+ ' Declare files to edit as relative paths or globs, or pass files: [] for read-only work.'
+			+ ' End your turn after delegating. Reports arrive in a batch when all tasks assigned this turn settle. Set report: "each" for earlier results.'
+			+ ' Use changes to verify the work.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -72,6 +75,15 @@ const catalog = [
 				member: { type: 'string', description: 'The member whose task to retry.' },
 				profile: { type: 'integer', minimum: 1, maximum: 8, description: 'Optional replacement worker profile number.' },
 			},
+			required: ['member'],
+		},
+	},
+	{
+		name: 'changes',
+		description: 'Verify a worker’s edits with Otrion’s change summary and a bounded unified diff. Without a Git commit, only observed files are available.',
+		inputSchema: {
+			type: 'object',
+			properties: { member: { type: 'string', description: 'The worker’s name, such as worker-1.' } },
 			required: ['member'],
 		},
 	},

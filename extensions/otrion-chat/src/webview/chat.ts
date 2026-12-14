@@ -107,6 +107,7 @@ function closeChoices() {
 
 function updateMetadata(data: SessionMetadata) {
 	const commandsChanged = metadata.commands !== data.commands && JSON.stringify(metadata.commands) !== JSON.stringify(data.commands);
+	if (metadata.cwd !== data.cwd) { composerGit.render(); }
 	metadata = data;
 	if (commandsChanged && !suggestions.hidden && input.textContent.startsWith('/')) { suggest(); }
 	const { connected, configuring } = data;
@@ -211,6 +212,7 @@ type SessionChoice = { id: string; label: string; detail?: string; cwd?: string;
 	group?: string;
 	/** Set on an orchestrator that needs an agent that is not enabled. Its detail says which. */
 	unavailable?: boolean; };
+const composerGit = createGitIndicator('git');
 const teamBar = createTeamBar();
 const sessionTools = createSessionTools();
 const workspaceControls = createWorkspaceControls();
@@ -343,6 +345,7 @@ document.addEventListener('keydown', event => {
 });
 
 function showPanel(which?: 'model' | 'context' | 'mode') {
+	composerGit.close();
 	sessionTools.close();
 	hideSuggestions();
 	if (!sessionMenu.hidden && menuKind === 'history') { post({ type: 'endHistory' }); }
@@ -354,6 +357,107 @@ function showPanel(which?: 'model' | 'context' | 'mode') {
 		element(id).setAttribute('aria-expanded', String(id === which));
 	}
 }
+
+/** The team header always describes the conductor's folder, even in a member's worktree. */
+function createGitIndicator(id: 'git' | 'team-git') {
+	const trigger = element(id);
+	const panel = element(id + '-panel');
+	const actions = id === 'git' ? element('git-actions') : undefined;
+	const details = actions ? element('git-details') : panel;
+	let rendered = '';
+	let hideTimer: number | undefined;
+
+	function close() {
+		window.clearTimeout(hideTimer);
+		if (actions && !actions.hidden) {
+			if (panel.contains(document.activeElement)) { trigger.focus(); }
+			actions.hidden = true;
+			panel.setAttribute('role', 'tooltip');
+			panel.removeAttribute('aria-labelledby');
+			trigger.setAttribute('aria-expanded', 'false');
+		}
+		panel.hidden = true;
+	}
+
+	function preview() {
+		if (trigger.matches(':disabled') || document.querySelector('.popover:not([hidden], [role=tooltip])')) { return; }
+		for (const other of document.querySelectorAll<HTMLElement>('.git-panel[role=tooltip]')) { other.hidden = other !== panel; }
+	}
+	trigger.addEventListener('mouseenter', preview);
+	trigger.addEventListener('focus', preview);
+	for (const node of [trigger, panel]) {
+		node.addEventListener('mouseleave', () => {
+			// Allow the pointer to cross the gap to read or scroll the tooltip.
+			hideTimer = window.setTimeout(() => {
+				if ((!actions || actions.hidden) && !panel.matches(':hover') && !trigger.matches(':hover, :focus-visible')) { close(); }
+			}, 150);
+		});
+		node.addEventListener('focusout', event => {
+			const next = event.relatedTarget;
+			if (!(next instanceof Node) || (!panel.contains(next) && !trigger.contains(next))) { close(); }
+		});
+	}
+	window.addEventListener('blur', close);
+	document.addEventListener('keydown', event => {
+		if (event.key === 'Escape' && !panel.hidden) { close(); }
+	});
+	if (actions) {
+		trigger.addEventListener('click', () => {
+			if (!actions.hidden) { close(); return; }
+			showPanel();
+			panel.setAttribute('role', 'dialog');
+			panel.setAttribute('aria-labelledby', 'git-title');
+			trigger.setAttribute('aria-expanded', 'true');
+			panel.hidden = actions.hidden = false;
+			element('git-refresh').focus();
+		});
+		element('git-refresh').addEventListener('click', () => post({ type: 'refreshGit' }));
+		element('git-init').addEventListener('click', () => {
+			close();
+			post({ type: 'initGit' });
+		});
+		window.addEventListener('focus', () => { if (tabId) { post({ type: 'refreshGit' }); } });
+	}
+
+	return {
+		close,
+		render(git?: import('../gitState').GitState, cwd?: string, canInit = false) {
+			const key = JSON.stringify([git, cwd, canInit]);
+			if (key === rendered) { return; }
+			rendered = key;
+			if (actions) {
+				trigger.toggleAttribute('disabled', !git);
+				element('git-init').hidden = git?.kind !== 'none' || !canInit;
+			} else {
+				trigger.hidden = !git || git.kind === 'repo';
+				trigger.textContent = git?.kind === 'no-commit' ? 'Git: no commits' : 'No Git · shared';
+			}
+			if (!git || trigger.hidden) {
+				close();
+				details.replaceChildren();
+				delete trigger.dataset.kind;
+				trigger.setAttribute('aria-label', 'Checking Git status…');
+				return;
+			}
+			trigger.dataset.kind = git.kind;
+			const title = git.kind === 'repo' ? 'Git: ' + git.branch + ' · ' + git.root
+				: git.kind === 'no-commit' ? 'Git repository has no commits'
+					: git.kind === 'none' ? 'Git is off for this folder' : 'Git is unavailable';
+			const notes = git.kind === 'repo' ? 'Team tasks can run in isolated worktrees when the workspace policy allows it.'
+				: (git.kind === 'no-commit' ? 'Worktrees need a first commit, so team tasks run in shared mode one at a time when their files overlap.'
+					: 'Agents work directly in this folder. Team tasks run in shared mode: no worktrees are created. Tasks that edit the same or undeclared files run one at a time, so parallel edits are limited.')
+				+ ' Change diffs and line counts are unavailable; Otrion lists the edited files instead.';
+			trigger.setAttribute('aria-label', title);
+			const heading = chatLabel('h2', title);
+			heading.id = id + '-title';
+			details.replaceChildren(heading);
+			if (git.reason) { details.append(chatLabel('p', git.reason)); }
+			details.append(chatLabel('p', notes));
+			if (git.kind !== 'repo' && cwd) { details.append(chatLabel('p', cwd, 'git-path')); }
+		},
+	};
+}
+
 function openSettingsMenu(id: 'model' | 'mode') {
 	const opening = element(id + '-panel').hidden;
 	showPanel(opening ? id : undefined);
@@ -404,7 +508,7 @@ for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data
 	});
 }
 document.addEventListener('pointerdown', event => {
-	if (!(event.target instanceof Element) || event.target.closest('.popover, #model, #mode, #folder, #context, #home-new')) { return; }
+	if (!(event.target instanceof Element) || event.target.closest('.popover, #model, #mode, #folder, #context, #git, #home-new')) { return; }
 	if (input.contains(event.target) && element('model-panel').hidden && element('mode-panel').hidden) { return; }
 	showPanel();
 }, true);
@@ -887,6 +991,8 @@ window.addEventListener('message', ({ data }) => {
 	} else if (data.type === 'dismissHistory') {
 		if (menuKind === 'history') { showPanel(); }
 		refreshSidebar();
+	} else if (data.type === 'gitState') {
+		if (data.tabId === tabId && (!metadata.cwd || data.cwd === metadata.cwd)) { composerGit.render(data.git, data.cwd, data.canInit); }
 	} else if (data.type === 'team') {
 		teamBar.update(data.tabId, data.team, tabId);
 		if (data.tabId === tabId) { updateComposer(); }
@@ -932,6 +1038,7 @@ window.addEventListener('message', ({ data }) => {
 		busy = data.busy;
 		allowed = data.allowed;
 		trusted = data.trusted;
+		element('git').hidden = !trusted;
 		loaded = true;
 		element('home').hidden = true;
 		agentName = data.agentName;
@@ -939,6 +1046,7 @@ window.addEventListener('message', ({ data }) => {
 		element('welcome-title').textContent = 'Start a conversation';
 		if (tabId !== data.tabId) {
 			showPanel();
+			composerGit.render();
 			tabId = data.tabId;
 			teamBar.show(tabId);
 			lastCaret = undefined;

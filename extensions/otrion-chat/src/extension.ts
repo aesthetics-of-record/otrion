@@ -9,7 +9,8 @@ import { SessionHistory } from './history';
 import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
 import { chatHtml } from './chatHtml';
-import { createSession, type SessionNotice, type SessionRecord } from './chatSession';
+import { createSession, workspaceDirectory, type SessionNotice, type SessionRecord } from './chatSession';
+import { cachedGitState, gitState, type GitState } from './gitState';
 import { BackgroundAgents } from './backgroundAgents';
 import type { AgentTransport } from './agentTransport';
 import { firstPrompt, lineFragment, mentionName, type ChatMessage, type MessagePart } from './transcript';
@@ -189,6 +190,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	function empty() {
 		active = '';
+		if (view) { gitViews.delete(view.webview); }
 		save();
 		return refreshHome();
 	}
@@ -322,6 +324,61 @@ export function activate(context: vscode.ExtensionContext) {
 
 	const publishedTeams = new Map<string, string>();
 	const workspaces = new TeamWorkspace(records, membersOf, id => !!tabs.get(id)?.busy, id => tabs.get(id)?.suspend());
+	const gitViews = new WeakMap<vscode.Webview, { id: string; cwd: string; git?: GitState; canInit?: boolean }>();
+	const gitTarget = (id: string) => editors.get(id) ?? (id === active ? view : undefined);
+	/** A session can change folder or be replaced while Git or the command registry is responding. */
+	async function refreshGit(id: string, refresh = false) {
+		const target = gitTarget(id);
+		const cwd = tabs.get(id)?.cwd;
+		if (!target?.visible || !cwd || !vscode.workspace.isTrusted) { return; }
+		const webview = target.webview;
+		const previous = gitViews.get(webview);
+		const same = previous?.id === id && previous.cwd === cwd;
+		if (!refresh && same && previous.git === cachedGitState(cwd)) { return; }
+		const request = same ? { ...previous } : { id, cwd };
+		gitViews.set(webview, request);
+		const parent = records.get(teamRoot(id))?.cwd;
+		let git: GitState;
+		try {
+			if (!records.get(id)?.cwd && !vscode.workspace.workspaceFolders?.length) { await workspaceDirectory(context); }
+			[git] = await Promise.all([gitState(cwd, refresh || !same), parent && parent !== cwd ? gitState(parent, refresh) : undefined]);
+		} catch {
+			git = { kind: 'unavailable', reason: 'The working folder is unavailable.' };
+		}
+		const canInit = git.kind === 'none' && await vscode.commands.getCommands(true).then(commands => commands.includes('git.init'), () => false);
+		if (gitViews.get(webview) !== request || gitTarget(id) !== target || tabs.get(id)?.cwd !== cwd) { return; }
+		gitViews.set(webview, { id, cwd, git, canInit });
+		if (!same || previous.canInit !== canInit || JSON.stringify(previous.git) !== JSON.stringify(git)) {
+			void webview.postMessage({ type: 'gitState', tabId: id, cwd, git, canInit });
+		}
+		publishTeams();
+	}
+	async function initializeGit(webview: vscode.Webview, id: string) {
+		const shown = gitViews.get(webview);
+		if (!shown?.canInit || shown.id !== id || !vscode.workspace.isTrusted || tabs.get(id)?.cwd !== shown.cwd) { return; }
+		try {
+			if ((await gitState(shown.cwd, true)).kind === 'none' && gitTarget(id)?.webview === webview && tabs.get(id)?.cwd === shown.cwd) {
+				await vscode.commands.executeCommand('git.init');
+			}
+		} catch (error) {
+			void vscode.window.showErrorMessage(error.message);
+		} finally {
+			refreshGitViews();
+		}
+	}
+	let gitPoll: NodeJS.Timeout | undefined;
+	function refreshGitViews() {
+		const visible = [...editors].filter(([, panel]) => panel.visible).map(([id]) => id);
+		if (view?.visible && active) { visible.push(active); }
+		for (const id of visible) { void refreshGit(id, true); }
+		if (visible.length) { gitPoll ??= setInterval(refreshGitViews, 10_000); }
+		else { clearInterval(gitPoll); gitPoll = undefined; }
+	}
+	// The first commit can create the branch ref without touching HEAD itself.
+	const watcher = vscode.workspace.createFileSystemWatcher('**/{.git,.git/HEAD,.git/refs/heads/**}');
+	context.subscriptions.push(watcher, watcher.onDidCreate(refreshGitViews), watcher.onDidDelete(refreshGitViews),
+		watcher.onDidChange(refreshGitViews), vscode.window.onDidChangeWindowState(state => { if (state.focused) { refreshGitViews(); } }),
+		{ dispose: () => clearInterval(gitPoll) });
 	// Count overlapping turns once. Time waiting in the task queue is not agent runtime.
 	function updateClock(root: SessionRecord) {
 		const running = teamIds(root.id).some(id => tabs.get(id)?.busy);
@@ -350,7 +407,7 @@ export function activate(context: vscode.ExtensionContext) {
 				reviewOf: task?.reviewOf, workspaceOf: task?.workspaceOf,
 				activity: tab?.activity, reason: task?.reason || (state === 'failed' ? task?.result?.slice(0, 240) : task?.conflict),
 				attempt: task?.attempt, supersededBy: task?.supersededBy, applied: task?.applied, unavailable: workspaces.unavailable(record),
-				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: !!task?.worktree || (task?.role === 'worker' && !task.isolated && !!files?.length),
+				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: workspaces.canDiff(record),
 				canRetry: !!task?.task && !task.supersededBy && ['failed', 'interrupted', 'stopped'].includes(state),
 				startedAt: task?.startedAt, elapsedMs: task?.elapsedMs, tokens: record.tokens, contextTokens: record.contextTokens };
 		};
@@ -359,7 +416,9 @@ export function activate(context: vscode.ExtensionContext) {
 			[agents[role.agent].name, role.model, role.description].filter(Boolean).join(' · '));
 		const sum = (key: 'tokens' | 'contextTokens') => members.some(row => row[key] !== undefined)
 			? members.reduce((total, row) => total + (row[key] ?? 0), 0) : undefined;
-		return { name: root.team.name, members, profiles, ...root.teamClock, tokens: sum('tokens'), contextTokens: sum('contextTokens') };
+		const cwd = root.cwd ?? tabs.get(root.id)?.cwd;
+		return { name: root.team.name, members, profiles, cwd, git: cwd ? cachedGitState(cwd) : undefined,
+			...root.teamClock, tokens: sum('tokens'), contextTokens: sum('contextTokens') };
 	}
 	function publishTeams() {
 		const shown: [string, vscode.Webview | undefined, string][] = [['', view?.webview, active]];
@@ -400,6 +459,8 @@ export function activate(context: vscode.ExtensionContext) {
 		team: id => records.get(id)?.team,
 		member: id => records.get(id)?.member,
 		members: id => membersOf(id).map(record => ({ id: record.id, title: sessionName(record), member: record.member! })),
+		gitState: conductor => workspaces.gitState(conductor),
+		changes: (id, includeDiff) => workspaces.changes(id, includeDiff),
 		add(conductor, member, setup, name) {
 			const record: SessionRecord = { id: randomUUID(), agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: name,
 				setup: { model: setup.model, mode: setup.mode }, cwd: records.get(conductor)?.cwd };
@@ -447,6 +508,7 @@ export function activate(context: vscode.ExtensionContext) {
 			const panel = editors.get(record.id);
 			if (panel) { void panel.webview.postMessage(message); }
 			else if (active === record.id || message.type === 'restoreDraft') { void view?.webview.postMessage(message); }
+			if (message.type === 'state' || message.type === 'metadata') { void refreshGit(record.id); }
 		}, () => {
 			transcripts.update(record.id, record.messages);
 			save();
@@ -467,6 +529,8 @@ export function activate(context: vscode.ExtensionContext) {
 				return [await teamServer.tools(record.id, record.team ? memberRoles(record.team) : [], hub.instructions(record.id))];
 			},
 			turnEnded: end => hub.turnEnded(record.id, end),
+			continueMember: reply => hub.continueMember(record.id, reply),
+			inWorktree: () => !!record.member && record.cwd !== records.get(record.member.parent)?.cwd,
 		});
 		tabs.set(record.id, controller);
 		if (running) { controller.adopt(running.transport, running.state); }
@@ -506,7 +570,7 @@ export function activate(context: vscode.ExtensionContext) {
 			if (!record.team) { continue; }
 			if (!isBusy(record.id) && record.teamClock) { delete record.teamClock.started; }
 			if (vscode.workspace.isTrusted && (tabs.has(record.id) || savedTabs.includes(record.id)) &&
-				(record.team.inbox?.length || membersOf(record.id).some(({ member }) =>
+				(record.team.delivery || record.team.inbox?.length || membersOf(record.id).some(({ member }) =>
 					member && (member.queuedPrompt || member.pending || (!member.reported && !member.supersededBy && member.state !== 'stopped'))))) {
 				if (!tabs.has(record.id)) { await load(record); if (!tabs.has(record.id)) { mount(record); } }
 				hub.resume(record.id);
@@ -540,6 +604,7 @@ export function activate(context: vscode.ExtensionContext) {
 		recent.dispose();
 		active = id;
 		tabs.get(id)!.select();
+		refreshGitViews();
 	}
 	function openHistory(key: string, source: SessionHistory) {
 		const info = source.entries.get(key);
@@ -623,11 +688,13 @@ export function activate(context: vscode.ExtensionContext) {
 			const tab = tabs.get(current);
 			if (message?.type === 'ready') {
 				publishedTeams.delete(editorId ?? '');
+				gitViews.delete(webview);
 				const initial = message.drafts ?? {};
 				if (editorId) {
 					const movedDraft = drafts.get(editorId);
 					if (!movedDraft && Array.isArray(initial[editorId])) { drafts.set(editorId, initial[editorId]); }
 					tab?.select();
+					refreshGitViews();
 					publishTeams();
 					if (movedDraft?.length) { void webview.postMessage({ type: 'restoreDraft', tabId: editorId, parts: movedDraft }); }
 					return;
@@ -650,6 +717,7 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 				}
 				if (tab) { tab.resync(); void presentMenu(); } else { void empty().then(presentMenu); }
+				refreshGitViews();
 				presentComposer();
 				return;
 			}
@@ -734,6 +802,8 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (!tab) { return; }
 			switch (message?.type) {
+				case 'refreshGit': void refreshGit(current, true); break;
+				case 'initGit': void initializeGit(webview, current); break;
 				case 'agentAnswer':
 					tab.answer(message.key, message.action, message.values);
 					break;
@@ -908,9 +978,11 @@ export function activate(context: vscode.ExtensionContext) {
 	vscode.commands.registerCommand('otrion.chat.closeTab', close),
 	vscode.workspace.onDidChangeWorkspaceFolders(() => {
 		for (const tab of tabs.values()) { tab.snapshot(); }
+		refreshGitViews();
 	}),
 	vscode.workspace.onDidGrantWorkspaceTrust(() => {
 		refreshUsage();
+		refreshGitViews();
 		for (const id of editors.keys()) { void tabs.get(id)?.configure(); }
 		if (active) { void tabs.get(active)?.configure(); } else { empty(); }
 	}), vscode.workspace.onDidChangeConfiguration(e => {
@@ -955,7 +1027,7 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (!tabs.has(id)) { mount(record); }
 			editors.set(id, panel);
-			const focus = panel.onDidChangeViewState(refreshUsage);
+			const focus = panel.onDidChangeViewState(() => { refreshUsage(); refreshGitViews(); });
 			panel.title = title(record);
 			panel.iconPath = editorIcon(id);
 			const listener = bindWebview(panel.webview, id);
@@ -964,6 +1036,7 @@ export function activate(context: vscode.ExtensionContext) {
 				listener.dispose();
 				if (editors.get(id) !== panel) { return; }
 				editors.delete(id);
+				refreshGitViews();
 				publishedTeams.delete(id);
 				const shown = teamRoot(active) === id;
 				if (record.team) { hub.stopTeam(id); }
@@ -980,7 +1053,10 @@ export function activate(context: vscode.ExtensionContext) {
 			view = resolved;
 			ready = false;
 			const listener = bindWebview(resolved.webview);
-			const visibility = resolved.onDidChangeVisibility(() => { if (resolved.visible) { void refreshHome(); } });
+			const visibility = resolved.onDidChangeVisibility(() => {
+				refreshGitViews();
+				if (resolved.visible) { void refreshHome(); }
+			});
 			resolved.onDidDispose(() => {
 				visibility.dispose();
 				listener.dispose();
@@ -991,6 +1067,7 @@ export function activate(context: vscode.ExtensionContext) {
 					sidebar.dispose();
 					publishSidebar = undefined;
 					view = undefined;
+					refreshGitViews();
 				}
 			});
 		}
