@@ -16,7 +16,7 @@ import { firstPrompt, lineFragment, mentionName, type ChatMessage, type MessageP
 import { TranscriptStore } from './transcriptStore';
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
-import { describeRoles, memberRoles, orchestratorsKey, readOrchestrators, TeamHub, type Orchestrator } from './orchestration';
+import { describeRoles, memberFiles, memberRoles, orchestratorsKey, readOrchestrators, reportState, TeamHub, type Orchestrator } from './orchestration';
 import { TeamServer } from './teamServer';
 import { TeamWorkspace } from './teamWorkspace';
 
@@ -336,20 +336,25 @@ export function activate(context: vscode.ExtensionContext) {
 	function teamView(id: string) {
 		const root = records.get(teamRoot(id));
 		if (!root?.team) { return undefined; }
+		const tasks = membersOf(root.id);
+		const { held } = reportState(tasks.map(record => record.member!));
 		const entry = (record: SessionRecord) => {
 			const tab = tabs.get(record.id);
 			const task = record.member;
+			const files = task && memberFiles(task);
 			const state = tab?.busy ? tab.awaitingInput ? 'input' : 'working' : task?.state ?? 'idle';
 			return { id: record.id, role: task?.role ?? 'conductor', agent: record.agent, state,
 				title: task ? sessionName(record) : 'Conductor', detail: agents[record.agent].name,
-				name: task?.name, profile: task?.profile, files: task?.files, dependsOn: task?.dependsOn,
+				name: task?.name, profile: task?.profile, files, dependsOn: task?.dependsOn,
+				batch: task?.batch, report: task?.report, held: task && held.has(task), readOnly: task?.role === 'worker' && task.files?.length === 0,
+				reviewOf: task?.reviewOf, workspaceOf: task?.workspaceOf,
 				activity: tab?.activity, reason: task?.reason || (state === 'failed' ? task?.result?.slice(0, 240) : task?.conflict),
 				attempt: task?.attempt, supersededBy: task?.supersededBy, applied: task?.applied, unavailable: workspaces.unavailable(record),
-				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: !!task?.worktree || (task?.role === 'worker' && !task.isolated && !!task.files?.length),
+				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: !!task?.worktree || (task?.role === 'worker' && !task.isolated && !!files?.length),
 				canRetry: !!task?.task && !task.supersededBy && ['failed', 'interrupted', 'stopped'].includes(state),
 				startedAt: task?.startedAt, elapsedMs: task?.elapsedMs, tokens: record.tokens, contextTokens: record.contextTokens };
 		};
-		const members = [entry(root), ...membersOf(root.id).map(entry)];
+		const members = [entry(root), ...tasks.map(entry)];
 		const profiles = (root.team.workers ?? [root.team.worker]).map(role =>
 			[agents[role.agent].name, role.model, role.description].filter(Boolean).join(' · '));
 		const sum = (key: 'tokens' | 'contextTokens') => members.some(row => row[key] !== undefined)
@@ -432,7 +437,7 @@ export function activate(context: vscode.ExtensionContext) {
 		if (!vscode.workspace.isTrusted || !tabs.has(session)) { throw new Error('This team session is unavailable.'); }
 		return hub.call(session, tool, input);
 	});
-	context.subscriptions.push(teamServer);
+	context.subscriptions.push(hub, teamServer);
 	function mount(record: SessionRecord, running?: { transport: AgentTransport; state: string }) {
 		records.set(record.id, record);
 		const controller = createSession(context, store, record, message => {
@@ -459,7 +464,7 @@ export function activate(context: vscode.ExtensionContext) {
 			tools: async () => {
 				if (!record.team && !record.member) { return []; }
 				if (record.member) { await workspaces.validate(record); }
-				return [await teamServer.tools(record.id, record.team ? memberRoles(record.team) : [])];
+				return [await teamServer.tools(record.id, record.team ? memberRoles(record.team) : [], hub.instructions(record.id))];
 			},
 			turnEnded: end => hub.turnEnded(record.id, end),
 		});
@@ -501,7 +506,8 @@ export function activate(context: vscode.ExtensionContext) {
 			if (!record.team) { continue; }
 			if (!isBusy(record.id) && record.teamClock) { delete record.teamClock.started; }
 			if (vscode.workspace.isTrusted && (tabs.has(record.id) || savedTabs.includes(record.id)) &&
-				membersOf(record.id).some(other => other.member?.state === 'queued' || other.member?.pending)) {
+				(record.team.inbox?.length || membersOf(record.id).some(({ member }) =>
+					member && (member.queuedPrompt || member.pending || (!member.reported && !member.supersededBy && member.state !== 'stopped'))))) {
 				if (!tabs.has(record.id)) { await load(record); if (!tabs.has(record.id)) { mount(record); } }
 				hub.resume(record.id);
 			}

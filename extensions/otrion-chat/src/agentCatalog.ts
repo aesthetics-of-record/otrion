@@ -12,6 +12,9 @@ interface AgentProfile {
 	loginArgs?: string[];
 	keyEnv?: string;
 	platforms?: readonly string[];
+	/** The agent exposes MCP initialize instructions to the model. Otherwise include an inline brief. */
+	mcpInstructions?: boolean;
+	mcpInstructionsLimit?: number;
 }
 
 const nativePlatforms = ['darwin-x64', 'darwin-arm64', 'linux-x64', 'linux-arm64', 'win32-x64', 'win32-arm64'];
@@ -29,6 +32,7 @@ const catalog = {
 	},
 	claude: {
 		name: 'Claude Code', binary: 'claude-agent-acp',
+		mcpInstructions: true,
 		cli: { package: '@anthropic-ai/claude-code', version: '2.1.341', variable: 'CLAUDE_CODE_EXECUTABLE' },
 		description: 'Anthropic’s coding agent for Claude.',
 		website: 'https://github.com/agentclientprotocol/claude-agent-acp',
@@ -36,6 +40,7 @@ const catalog = {
 	},
 	codex: {
 		name: 'Codex', binary: 'codex-acp',
+		mcpInstructions: true, // MCP tool namespace description
 		cli: { package: '@openai/codex', version: '0.176.1', variable: 'CODEX_PATH' },
 		description: 'OpenAI’s coding agent for your workspace.',
 		website: 'https://github.com/agentclientprotocol/codex-acp',
@@ -43,6 +48,8 @@ const catalog = {
 	},
 	grok: {
 		name: 'Grok Build', binary: 'grok',
+		mcpInstructions: true,
+		mcpInstructionsLimit: 2048, // The host truncates server instructions in its MCP tool listing.
 		description: 'xAI’s coding agent for Grok and third-party models.',
 		website: 'https://docs.grok.com/build/overview',
 		platforms: nativePlatforms,

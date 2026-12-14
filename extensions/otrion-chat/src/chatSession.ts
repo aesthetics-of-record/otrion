@@ -8,7 +8,7 @@ import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, t
 import type { AgentLauncher, AgentTransport } from './agentTransport';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
-import { conductorBrief, plainPrompt, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
+import { conductorBrief, inlineBrief, plainPrompt, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
 import { rememberAgentOptions } from './agentOptions';
 import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
@@ -688,8 +688,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			return;
 		}
 		const id = selected;
-		// A conductor learns how its team works along with the first prompt.
-		const brief = record.team && !record.team.briefed ? conductorBrief(record.team) : undefined;
+		const brief = record.team && !record.team.briefed ? inlineBrief(id, conductorBrief(record.team)) : undefined;
 		if (brief) {
 			parts.push({ type: 'text', text: brief });
 			pendingMessage.text += brief;
@@ -716,7 +715,10 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				return;
 			}
 			record.pendingFirstPrompt = false;
-			if (brief && record.team) { record.team.briefed = true; }
+			if (record.team) {
+				record.team.briefed = true;
+				record.team.batch = (record.team.batch ?? 0) + 1;
+			}
 			if (queuedId) { removeQueued(queuedId); }
 			record.updatedAt = new Date().toISOString();
 			active.prompting = true;

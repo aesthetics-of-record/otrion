@@ -29,6 +29,8 @@ type ToolHandler = (session: string, tool: string, input: Record<string, unknown
 
 const windows = process.platform === 'win32';
 const maximumRequest = 4 * 1024 * 1024;
+// Leave room for the address and token in a 64 KiB file even if JSON escapes every character.
+const maximumInstructions = 10_000;
 
 /**
  * Where teams reach this window. Each agent starts a small tools process that
@@ -103,14 +105,14 @@ export class TeamServer {
 	}
 
 	/** Also points the session's running tools process here. Members receive no delegation roles. */
-	async tools(session: string, roles: MemberRole[]): Promise<TeamTools> {
+	async tools(session: string, roles: MemberRole[], instructions?: string): Promise<TeamTools> {
 		const address = await (this.#listening ??= this.#listen());
 		const file = join(this.directory, session + '.json');
 		// The tools process must never read half a file.
 		const draft = file + '.' + randomBytes(4).toString('hex');
 		const token = this.#tokens.get(session) ?? randomBytes(24).toString('hex');
 		this.#tokens.set(session, token);
-		await writeFile(draft, JSON.stringify({ address, token }), { mode: 0o600 });
+		await writeFile(draft, JSON.stringify({ address, token, instructions: instructions?.slice(0, maximumInstructions) }), { mode: 0o600 });
 		await rename(draft, file);
 		// Otrion's own runtime runs the script. The variable makes Electron behave as Node.js.
 		return { name: 'otrion-team', command: process.execPath, args: [this.script, file, session, roles.join(',')], env: [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] };

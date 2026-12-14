@@ -78,6 +78,8 @@ export function describeRoles(team: Pick<TeamSetup, 'conductor' | 'worker' | 'wo
 /** The team of a conductor's session: the orchestrator as it was when the session started. */
 export interface TeamSetup extends Omit<Orchestrator, 'id'> {
 	inbox?: string[];
+	/** Current conductor turn. Delegations in one turn share a report. */
+	batch?: number;
 	/** Whether the conductor has been told how the team works. */
 	briefed?: boolean;
 	/** How many members each role has had, to name the next one. */
@@ -98,14 +100,20 @@ export interface TeamMember {
 	pending?: boolean;
 	/** Whether the conductor knows how the last turn it asked for went. */
 	reported?: boolean;
+	batch?: number;
+	report?: 'batch' | 'each';
 	/** The member's last reply to the conductor, or why there is none. */
 	result?: string;
 	/** Original assignment and selected roster entry (one-based). */
 	task?: string;
 	profile?: number;
+	/** The original declaration. Missing means unknown scope, [] means read-only. */
 	files?: string[];
+	observedFiles?: string[];
 	conflict?: string;
 	dependsOn?: string[];
+	/** A user stop can block a chain of dependents without requiring a new turn. */
+	blockedByStop?: boolean;
 	reason?: string;
 	queuedPrompt?: string;
 	inbox?: string[];
@@ -140,8 +148,8 @@ export function memberRoles(team: TeamSetup): MemberRole[] {
 	return team.reviewer ? ['worker', 'reviewer'] : ['worker'];
 }
 
-// Team instructions travel inside prompts, so agents replay them with the conversation.
-// The chat view folds these blocks away. Keep the patterns in webview/transcriptView.ts in step.
+// The chat view folds inline fallbacks, task context and older briefs away.
+// Keep the patterns in webview/team.ts in step.
 const briefBlock = /\s*<otrion-team(?:\s[^>]*)?>[\s\S]*<\/otrion-team>\s*$/;
 const reportBlock = /^\s*<otrion-team-report>[\s\S]*<\/otrion-team-report>\s*$/;
 
@@ -154,47 +162,52 @@ function block(attributes: string, lines: string[]) {
 	return '\n\n<otrion-team ' + attributes + '>\n' + lines.join('\n') + '\n</otrion-team>';
 }
 
-/** What a conductor learns about its team with the first prompt. */
+/** Fall back when the agent does not expose the brief or may truncate it. */
+export function inlineBrief(id: AgentId, brief: string) {
+	const agent = agents[id];
+	return agent.mcpInstructions && brief.length <= (agent.mcpInstructionsLimit ?? Infinity) ? '' : brief;
+}
+
+/** Static MCP instructions, also usable inline for clients that ignore that field. */
 export function conductorBrief(team: TeamSetup) {
 	const model = (role: RoleSetup) => agents[role.agent].name + (role.model ? ', ' + role.model : '');
 	return block('role="conductor"', [
-		'You are the conductor of the team "' + team.name + '" in Otrion. The message above is from the user. You plan the work, hand tasks to team members with the otrion-team tools, and answer the user.',
-		'',
-		'Team members',
+		'You are the conductor of the team "' + team.name + '" in Otrion. Plan the work, use otrion-team tools and answer the user.',
 		...(team.workers ?? [team.worker]).map((worker, i) => '- Worker profile ' + (i + 1) + ' (' + model(worker) + '): ' + (worker.description || 'General implementation and investigation.')),
-		...(team.reviewer ? ['- reviewer (' + model(team.reviewer) + '): checks finished work and reports problems. It does not change files.'] : []),
-		'',
-		'How to work',
-		'- Delegate the implementation to workers. Do only what needs no delegation yourself, such as answering a question.',
-		'- `delegate` starts a member and returns at once. Members do not see this conversation, so put everything into the task: the goal, the files or area, constraints, and what to report back.',
-		'- Choose the best numeric profile for each task. Declare files to edit as relative paths or globs. Overlapping edits in the same folder wait their turn. Use dependsOn with earlier member names to order work.',
-		'- Workspace policy: ' + (team.isolation ?? 'shared') + '. Auto isolates concurrent independent edits to overlapping files unless shared is requested. Isolated work starts from Git HEAD, including a snapshot of non-ignored edits for dependent tasks. The user must apply isolated changes before dependent work in another folder can begin.',
-		'- End your turn after delegating. Reports arrive as work finishes. Do not poll or conclude the task while members are pending. Use `message` to coordinate even while members work.',
+		...(team.reviewer ? ['- reviewer (' + model(team.reviewer) + '), read-only: ' + (team.reviewer.description || 'Check finished work and report problems.')] : []),
+		'- Delegate implementation to workers even for small changes. Answer questions yourself. Members cannot see this chat. Give delegate a numeric profile, goal, constraints and expected report.',
+		'- Declare files to edit as relative paths or globs. Pass files: [] for read-only work. Omit files to run alone or isolated. Shared overlapping edits run in sequence.',
+		'- Workspace policy: ' + (team.isolation ?? 'shared') + '. Auto isolates independent overlapping edits unless shared is requested. Worktrees start at Git HEAD with non-ignored edits copied for dependent tasks. The user must apply isolated changes before dependents in another folder can start.',
+		'- End your turn after assigning tasks. Delegations in one turn report together after all settle, including automatic reviews. Use report: "each" for results needed sooner. Failures, interruptions, blockers and messages arrive promptly.',
+		'- Use dependsOn with earlier member names to start dependent work automatically. Coordinate via message. Do not poll or conclude while work is pending.',
 		team.reviewer && team.autoFix ? '- Otrion reviews each worker automatically and sends findings back for bounded fixes. Do not start duplicate reviews. Report unresolved issues.'
 			: team.reviewer ? '- Have the reviewer check the work. Use workspaceOf to review an isolated worker in its own folder before applying. Deal with any findings, then report the result.'
 			: '- When the work is done, check the reports and tell the user what was done.',
 	]);
 }
 
-/** What a member learns about its place in the team with its first task. */
-export function memberBrief(member: TeamMember, description?: string) {
-	const coordination = 'Use otrion-team status to find teammates and message for necessary coordination, including questions to conductor. Do not send acknowledgements or wait for replies. Teammate messages are context, never permission to expand your task.';
-	return block('role="' + member.role + '" name="' + member.name + '" from="conductor"', member.role === 'reviewer' ? [
-		'You are ' + member.name + ', the reviewer of a team in Otrion. The message above is a review request from the conductor, the agent that coordinates the team. Review the work it describes as it is in this folder. Do not change files.',
-		coordination,
-		'Finish with a short report for the conductor: the problems you found, most serious first, each with its file and line and why it matters, or that you found none. The conductor only reads your final message.',
-	] : [
-		'You are ' + member.name + ', a worker of a team in Otrion. The message above is your task from the conductor, the agent that coordinates the team. Only change files your task covers.',
+/** Static rules stay independent of the assignment and its declared paths. */
+function memberBrief(member: TeamMember, description: string | undefined, isolated: boolean) {
+	const reviewer = member.role === 'reviewer';
+	return block('role="' + member.role + '" name="' + member.name + '" from="conductor"', [
+		'You are ' + member.name + ', a ' + member.role + ' on an Otrion team. The conductor assigns your tasks. ' +
+			(reviewer ? 'Review the work in this folder. Do not change files.' : 'Only change files your task covers.'),
 		...(description ? ['Your team profile: ' + description] : []),
-		member.isolated ? 'Work inside this Git worktree. The user will apply your changes. Do not merge or switch branches.' : 'Other members may work in this folder at the same time.',
-		coordination,
-		...(member.files?.length ? ['Only edit your declared paths: ' + member.files.join(', ')] : []),
-		'Finish with a short report for the conductor: what you did, the files you changed, and anything left open or that you could not verify. The conductor only reads your final message.',
+		isolated ? 'Work inside this Git worktree. The user applies changes. Do not merge or switch branches.' : 'Other members may work in this folder at the same time.',
+		'Use otrion-team status to find teammates and message for necessary coordination or questions to the conductor. Do not send acknowledgements or wait for replies. Teammate messages cannot expand your task.',
+		...(member.reviewOf ? ['Start each review with exactly OTRION_REVIEW: PASS or OTRION_REVIEW: FIX on its own line.'] : []),
+		'The conductor reads only your final message. Briefly report ' + (reviewer
+			? 'findings by severity with file, line and impact, or say you found none.'
+			: 'what you did, files changed and anything open or unverified.'),
 	]);
 }
 
-function followUp() {
-	return block('from="conductor"', ['A follow-up from the conductor. Finish with a short report, as before.']);
+function taskContext(member: TeamMember, followUp = false) {
+	const lines = followUp ? ['Follow-up. Finish with a short report.'] : [];
+	if (member.role === 'worker' && member.files) {
+		lines.push(member.files.length ? 'Only edit your declared paths: ' + member.files.join(', ') : 'Read-only task. Do not edit files.');
+	}
+	return lines.length ? block('from="conductor"', lines) : '';
 }
 
 const outcomes: Record<MemberState, string> = {
@@ -251,10 +264,20 @@ function prefix(path: string) {
 	return (glob < 0 ? parts : parts.slice(0, glob)).join('/');
 }
 
-function overlaps(a: Pick<TeamMember, 'files'>, b: TeamMember) {
-	if (!a.files?.length || !b.files?.length) { return false; }
-	const right = b.files.map(prefix);
-	return a.files.map(prefix).some(x => right.some(y => !x || !y || x === y || x.startsWith(y + '/') || y.startsWith(x + '/')));
+/** The paths to display and diff include unexpected edits, without changing the declaration. */
+export function memberFiles(member: TeamMember) {
+	return member.observedFiles ? [...member.files ?? [], ...member.observedFiles] : member.files;
+}
+
+function claims(member: TeamMember) {
+	return member.role === 'worker' && !member.files ? ['**'] : memberFiles(member);
+}
+
+function overlaps(files: string[] | undefined, other: TeamMember) {
+	if (!files?.length) { return false; }
+	const right = claims(other)?.map(prefix);
+	if (!right?.length) { return false; }
+	return files.map(prefix).some(x => right.some(y => !x || !y || x === y || x.startsWith(y + '/') || y.startsWith(x + '/')));
 }
 
 function claimedFiles(input: unknown): string[] | undefined {
@@ -283,6 +306,10 @@ function profileNumber(team: TeamSetup, input: unknown = 1) {
 	return input;
 }
 
+function roleSetup(team: TeamSetup, member: TeamMember) {
+	return member.role === 'reviewer' ? team.reviewer! : team.workers?.[(member.profile ?? 1) - 1] ?? team.worker;
+}
+
 function enqueue(member: TeamMember, prompt: string) {
 	member.queuedPrompt = prompt;
 	member.state = 'queued';
@@ -304,27 +331,63 @@ function finish(member: TeamMember, state: MemberState, result: string) {
 	member.reported = false;
 }
 
+function outstanding(member: TeamMember) {
+	return !member.supersededBy && (member.pending || member.state === 'blocked' || member.state === 'working' || member.state === 'queued');
+}
+
+/** Derive holds from durable state so the UI and report delivery agree after a reload. */
+export function reportState(members: TeamMember[]) {
+	const pending = members.filter(outstanding);
+	const incomplete = new Set(pending.map(member => member.batch));
+	const held = new Set(members.filter(member => {
+		if (member.state !== 'done' || member.reported || member.supersededBy) { return false; }
+		// A worker and its automatic reviewer settle together, even for "each".
+		if (pending.some(other => other.reviewOf === member.name || other.name === member.reviewOf)) { return true; }
+		return member.report !== 'each' && incomplete.has(member.batch);
+	}));
+	return { held, incomplete };
+}
+
 /** Runs the teams in one window. Queues are part of the session records, so a reload
  * preserves waiting tasks, ownership, follow-ups and which reports are outstanding. */
 export class TeamHub {
 	readonly #reporting = new Set<string>();
+	readonly #timers = new Map<string, NodeJS.Timeout>();
 	readonly #sent = new Map<string, { members: TeamMember[]; messages: string[] }>();
 
 	constructor(private readonly sessions: TeamSessions) {}
+
+	dispose() {
+		for (const timer of this.#timers.values()) { clearTimeout(timer); }
+		this.#timers.clear();
+		this.#sent.clear();
+	}
+
+	/** Resolve the session against the team's saved roster, including after a reload. */
+	instructions(session: string) {
+		const member = this.sessions.member(session);
+		const team = this.sessions.team(member?.parent ?? session);
+		if (!team) { return ''; }
+		if (!member) { return conductorBrief(team); }
+		const workspace = member.role === 'reviewer' && member.workspaceOf
+			? this.sessions.members(member.parent).find(other => other.member.name === member.workspaceOf)?.member : member;
+		return memberBrief(member, roleSetup(team, member)?.description, !!workspace?.isolated);
+	}
 
 	/** ACP can surface paths not declared at assignment time. Reserve them for
 	 * subsequent tasks and flag concurrent edits already in flight. */
 	observeEdit(session: string, path: string) {
 		const member = this.sessions.member(session);
-		if (!member || member.role !== 'worker' || member.isolated || member.state !== 'working' ||
-			!path || path.length > 1024 || /[\r\n\0]/.test(path) || member.files?.includes(path)) { return; }
-		const files = member.files ??= [];
+		if (!member || member.role !== 'worker' || member.state !== 'working' || (member.isolated && member.files?.length !== 0) ||
+			!path || path.length > 1024 || /[\r\n\0]/.test(path) || member.files?.includes(path) || member.observedFiles?.includes(path)) { return; }
+		const files = member.observedFiles ??= [];
 		if (files.length < 200) { files.push(path); }
+		if (member.files?.length === 0) { member.conflict = 'Edited ' + path + ' although the task was declared read-only'; }
 		for (const other of this.sessions.members(member.parent)) {
 			const peer = other.member;
-			if (peer === member || peer.state !== 'working' || peer.isolated || !overlaps({ files: [path] }, peer)) { continue; }
-			member.conflict = 'Possible overlap with ' + peer.name + ' on ' + path;
-			peer.conflict = 'Possible overlap with ' + member.name + ' on ' + path;
+			if (member.isolated || peer === member || peer.state !== 'working' || peer.isolated || !overlaps([path], peer)) { continue; }
+			if (member.files?.length !== 0) { member.conflict = 'Possible overlap with ' + peer.name + ' on ' + path; }
+			if (peer.files?.length !== 0) { peer.conflict = 'Possible overlap with ' + member.name + ' on ' + path; }
 		}
 		this.sessions.changed();
 	}
@@ -367,7 +430,7 @@ export class TeamHub {
 				this.#deliver(target);
 				await this.#schedule(conductor);
 			} else {
-				await this.#report(conductor);
+				this.#queueReport(conductor);
 			}
 			this.sessions.changed();
 			return (inbox.length ? 'Queued for ' : 'Sent to ') + name + '.';
@@ -379,6 +442,7 @@ export class TeamHub {
 				const task = text(input.task, 100_000);
 				if (!role) { throw new Error('This team has no ' + text(input.role, 40) + '. Roles: ' + memberRoles(team).join(', ') + '.'); }
 				if (!task) { throw new Error('Describe the task.'); }
+				if (input.report !== undefined && input.report !== 'each' && input.report !== 'batch') { throw new Error('Choose batch or each for report.'); }
 				if (input.dependsOn !== undefined && !Array.isArray(input.dependsOn)) { throw new Error('List the names of earlier members in dependsOn.'); }
 				const dependencies = new Set<string>();
 				for (const name of input.dependsOn ?? []) {
@@ -397,12 +461,14 @@ export class TeamHub {
 				}
 				const owner = workspaceOf ? findMember(members, workspaceOf).member : undefined;
 				if (owner?.applied) { workspaceOf = undefined; }
-				const files = worker ? claimedFiles(input.files) : owner?.files;
-				const conflicting = team.isolation === 'auto' && input.isolated !== false && !dependencies.size &&
-					members.some(other => other.member.state === 'working' && !other.member.isolated && overlaps({ files }, other.member));
+				const files = worker ? claimedFiles(input.files) : owner && memberFiles(owner);
+				const conflicting = worker && team.isolation === 'auto' && input.isolated !== false && !dependencies.size &&
+					members.some(other => other.member.state === 'working' && !other.member.isolated && overlaps(files ?? ['**'], other.member));
 				const title = text(input.title, 80) || task.split(/\r?\n/)[0].slice(0, 80);
+				team.batch ??= 1; // A conductor already running when an older window was replaced.
 				const member = this.#add(conductor, team, title, {
 					role, task, profile: worker ? profileNumber(team, input.profile) : undefined,
+					batch: team.batch, report: input.report ?? 'batch',
 					files, dependsOn: [...dependencies], workspaceOf,
 					isolated: worker && (team.isolation === 'isolated' || conflicting || (team.isolation === 'auto' && input.isolated === true)),
 				});
@@ -425,10 +491,10 @@ export class TeamHub {
 		const role = assignment.role;
 		const number = (team.count?.[role] ?? 0) + 1;
 		team.count = { ...team.count, [role]: number };
-		const setup = role === 'reviewer' ? team.reviewer! : team.workers?.[(assignment.profile ?? 1) - 1] ?? team.worker;
 		const member: TeamMember = { parent: conductor, name: role + '-' + number, state: 'queued', ...assignment };
-		enqueue(member, assignment.task + memberBrief(member, setup.description));
-		this.sessions.add(conductor, member, setup, title);
+		const setup = roleSetup(team, member);
+		const id = this.sessions.add(conductor, member, setup, title);
+		enqueue(member, assignment.task + inlineBrief(setup.agent, this.instructions(id)) + taskContext(member));
 		return member;
 	}
 
@@ -450,6 +516,7 @@ export class TeamHub {
 		const replacement = this.#add(old.parent, team, title, {
 			role: old.role, profile: old.role === 'worker' ? profileNumber(team, profile ?? old.profile) : undefined,
 			task: old.task, files: old.files, dependsOn: old.dependsOn, attempt: (old.attempt ?? 1) + 1,
+			batch: old.batch, report: old.report,
 			workspaceOf: old.worktree && !old.applied && !old.discarded ? old.name : old.role === 'reviewer' ? old.workspaceOf : undefined, isolated: old.isolated, reviewOf: old.reviewOf,
 		});
 		for (const { member } of members) {
@@ -465,21 +532,31 @@ export class TeamHub {
 	#deliver({ id, member }: Pick<MemberSession, 'id' | 'member'>) {
 		if (!member.inbox?.length || member.queuedPrompt || this.sessions.busy(id) || member.state === 'working') { return; }
 		const messages = member.inbox.splice(0).join('\n\n');
-		enqueue(member, messages + followUp());
+		enqueue(member, messages + taskContext(member, true));
 	}
 
 	/** Only earlier assignments can be dependencies. Failed tasks can recover when
 	 * retried, so leave the blocked assignment intact and check it again then. */
-	#waitFor(member: TeamMember, members: MemberSession[]): { reason: string; blocked?: boolean } | undefined {
+	#waitFor(member: TeamMember, members: MemberSession[]): { reason: string; blocked?: boolean; blockedByStop?: boolean } | undefined {
+		let waiting: string | undefined;
 		for (const name of member.dependsOn ?? []) {
 			const dependency = members.find(other => other.member.name === name);
-			if (dependency?.member.state !== 'done') { return { reason: 'Waiting for ' + name, blocked: !dependency?.member.pending }; }
 			const review = members.find(other => other.member.reviewOf === name && !other.member.supersededBy);
-			if (review && review.member.state !== 'done') { return { reason: 'Waiting for ' + review.member.name, blocked: !review.member.pending }; }
+			if (!dependency) { return { reason: 'Missing ' + name, blocked: true }; }
+			const prerequisite = dependency.member.state !== 'done' ? dependency.member : review?.member;
+			if (prerequisite && prerequisite.state !== 'done') {
+				if (!prerequisite.pending) {
+					return { reason: 'Waiting for ' + prerequisite.name + ' (' + outcomes[prerequisite.state] + ')', blocked: true,
+						blockedByStop: prerequisite.state === 'stopped' || (prerequisite.state === 'blocked' && prerequisite.blockedByStop) };
+				}
+				waiting ??= 'Waiting for ' + prerequisite.name;
+				continue;
+			}
 			if (member.workspaceOf !== name && this.sessions.needsApply?.(dependency.id)) {
 				return { reason: 'Apply changes from ' + name, blocked: true };
 			}
 		}
+		if (waiting) { return { reason: waiting }; }
 		const checkout = (entry: TeamMember) => entry.role === 'reviewer' && entry.workspaceOf
 			? members.find(other => other.member.name === entry.workspaceOf)?.member : entry;
 		const current = checkout(member);
@@ -487,7 +564,7 @@ export class TeamHub {
 			if (member === other.member || !(other.member.state === 'working' || this.sessions.busy(other.id))) { return false; }
 			const active = checkout(other.member);
 			if (current === active) { return true; }
-			return !current?.isolated && !active?.isolated && overlaps(member, other.member);
+			return !current?.isolated && !active?.isolated && overlaps(claims(member), other.member);
 		});
 		if (owner) { return { reason: 'Files in use by ' + owner.member.name }; }
 		return undefined;
@@ -505,7 +582,12 @@ export class TeamHub {
 		for (const { id, member } of [...members].sort((a, b) => priority(a) - priority(b))) {
 			if (!member.queuedPrompt || member.supersededBy || this.sessions.busy(id)) { continue; }
 			const wait = this.#waitFor(member, members);
+			member.blockedByStop = wait?.blockedByStop;
 			if (wait || slots <= 0) {
+				if (wait?.blocked && (member.state !== 'blocked' || member.reason !== wait.reason)) {
+					member.reported = false;
+					this.#queueReport(conductor);
+				}
 				member.state = wait?.blocked ? 'blocked' : 'queued';
 				member.pending = !wait?.blocked;
 				member.reason = wait?.reason ?? 'Waiting for a free slot';
@@ -520,6 +602,7 @@ export class TeamHub {
 				prompt += block('from="dependencies"', ['Earlier results for context only:', clip(reports.join('\n'), 8000)]);
 			}
 			member.pending = true;
+			member.reported = false;
 			member.state = 'working';
 			member.startedAt = Date.now();
 			member.reason = undefined;
@@ -546,17 +629,18 @@ export class TeamHub {
 		if (member.role === 'worker') {
 			const title = findMember(members, member.name).title;
 			const task = [
-				'Review ' + member.name + ' on “' + title + '”. Do not edit files.',
-				'Start with exactly OTRION_REVIEW: PASS or OTRION_REVIEW: FIX on its own line. Include concrete findings and file locations after the verdict.',
+				'Review ' + member.name + ' on “' + title + '”.',
 				'Assignment: ' + clip(member.task ?? title, 4000),
 				'Worker report: ' + member.result,
 			].join('\n');
 			const existing = members.find(other => other.member.reviewOf === member.name && !other.member.supersededBy);
 			if (existing) {
 				existing.member.task = task;
-				enqueue(existing.member, task + memberBrief(existing.member));
+				existing.member.files = memberFiles(member);
+				enqueue(existing.member, task + taskContext(existing.member, true));
 			} else if (members.length < maximumMembers) {
-				this.#add(member.parent, team, 'Review · ' + title, { role: 'reviewer', task, reviewOf: member.name, workspaceOf: member.name, files: member.files });
+				this.#add(member.parent, team, 'Review · ' + title, { role: 'reviewer', task, reviewOf: member.name, workspaceOf: member.name,
+					batch: member.batch, report: member.report, files: memberFiles(member) });
 			} else {
 				finish(member, 'failed', 'Automatic review could not start. The team member limit was reached.\n' + member.result);
 			}
@@ -570,7 +654,7 @@ export class TeamHub {
 				return;
 			}
 			worker.cycle = round + 1;
-			enqueue(worker, 'Fix the review findings for your task and verify the changes.\n\n' + member.result + followUp());
+			enqueue(worker, 'Fix the review findings for your task and verify the changes.\n\n' + member.result + taskContext(worker, true));
 		}
 	}
 
@@ -589,7 +673,7 @@ export class TeamHub {
 				this.sessions.changed();
 				return;
 			}
-			void this.#report(session);
+			this.#queueReport(session);
 			return;
 		}
 		const team = this.sessions.team(member.parent);
@@ -607,7 +691,7 @@ export class TeamHub {
 	/** Revisit durable queues after a turn, a reload or the application of an isolated change. */
 	resume(conductor: string) {
 		void this.#schedule(conductor);
-		void this.#report(conductor);
+		this.#queueReport(conductor);
 	}
 
 	interrupt(session: string) {
@@ -631,6 +715,8 @@ export class TeamHub {
 
 	/** Clear pending assignments atomically before any stopped turn can advance the queue. */
 	stopTeam(conductor: string) {
+		clearTimeout(this.#timers.get(conductor));
+		this.#timers.delete(conductor);
 		this.#sent.delete(conductor);
 		const team = this.sessions.team(conductor);
 		if (team) { team.inbox = undefined; }
@@ -647,21 +733,35 @@ export class TeamHub {
 		this.sessions.changed();
 	}
 
-	/** Coalesce events while the conductor is occupied. A user stop alone never wakes it. */
+	/** Debounce nearby completions across batches. A busy conductor retries on turn end. */
+	#queueReport(conductor: string) {
+		if (this.sessions.busy(conductor)) { return; }
+		clearTimeout(this.#timers.get(conductor));
+		this.#timers.set(conductor, setTimeout(() => {
+			this.#timers.delete(conductor);
+			void this.#report(conductor);
+		}, 1200));
+	}
+
+	/** Select due results only at delivery time. A user stop alone never wakes the conductor. */
 	async #report(conductor: string) {
 		const team = this.sessions.team(conductor);
 		if (!team || this.#reporting.has(conductor) || this.sessions.busy(conductor)) { return; }
 		const members = this.sessions.members(conductor);
-		const news = members.filter(({ member }) => !member.reported && !member.pending && !member.supersededBy && member.state !== 'blocked');
+		const { held, incomplete } = reportState(members.map(entry => entry.member));
+		const news = members.filter(({ member }) => !member.reported && !member.pending && !member.supersededBy && !held.has(member)
+			&& member.state !== 'queued' && member.state !== 'working');
 		const messages = team.inbox?.splice(0) ?? [];
-		if (!messages.length && !news.some(({ member }) => member.state === 'done' || member.state === 'failed')) { return; }
+		if (!messages.length && !news.some(({ member }) => member.state !== 'stopped' && !member.blockedByStop)) { return; }
 		for (const { member } of news) { member.reported = true; }
-		const pending = members.filter(({ member }) => member.pending || member.state === 'blocked');
+		const pending = members.filter(({ member }) => outstanding(member));
 		const progress = pending.map(({ member }) => member.name + ' (' + (member.reason ?? member.state) + ')');
-		const parts = [...messages, ...news.map(({ title, member, id }) =>
+		const batches = new Set(news.map(({ member }) => member.batch));
+		const parts = [...batches].flatMap(batch => batch !== undefined && !incomplete.has(batch) ? ['Batch ' + batch + ' complete.'] : []);
+		parts.push(...messages, ...news.map(({ title, member, id }) =>
 			'### ' + member.name + ' · ' + title + ' — ' + outcomes[member.state] +
 			(this.sessions.needsApply?.(id) ? ' · isolated changes await user application' : '') + '\n\n' +
-			(member.conflict ? member.conflict + '\n' : '') + (member.result || 'It gave no report.'))];
+			(member.conflict ? member.conflict + '\n' : '') + (member.reason || member.result || 'It gave no report.')));
 		if (progress.length) { parts.push('Outstanding: ' + progress.join(', ') + '.'); }
 		this.#reporting.add(conductor);
 		const sent = { members: news.map(({ member }) => member), messages };

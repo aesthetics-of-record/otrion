@@ -160,9 +160,15 @@ Set up a team in **Otrion Settings → Orchestrators**. Choose the agent, model 
 | Worker | Carries out a task. Several workers can run at once. |
 | Reviewer | Checks finished work on request or after each worker finishes. Optional. Choose a read-only mode if supported. |
 
-Choose the team under **New Session** (+). Expand the sidebar header to see assignments, time, reported token usage or context occupancy, and outstanding decisions. Team time counts simultaneous turns once. Select a task to read the conversation, answer requests or send a follow-up. Open **…** for its file scope, dependencies, changes and controls. Retry failed, stopped or interrupted tasks in a fresh session, or explicitly reassign them to another profile. Earlier attempts remain readable. **Stop Team** clears pending work and stops active turns.
+Choose the team under **New Session** (+). The sidebar header shows time, reported token usage or context occupancy, and outstanding decisions. Team time counts simultaneous turns once. Expand the header to see the task tree under the conductor. Reviews appear under the worker they check and dependent tasks under their first prerequisite. Badges show other dependencies, report batches and file scope.
 
-Agents must accept local MCP programs. The conductor calls `delegate` with a worker profile, assignment, file paths or globs, and optional earlier task names in `dependsOn`. It can also `stop` and `retry` work. Members and the conductor use `status` and `message` to coordinate. Messages wait for the current turn by default. Steering can deliver them during a turn when supported. The conductor receives **Team report** updates as workers finish. Reports accumulate while the conductor is busy. Approval requests stay with the user.
+Select a task to read the conversation, answer requests or send a follow-up. Open **…** to inspect changes, retry a failed, stopped or interrupted task in a fresh session, or reassign it to another profile. Expand earlier attempts to read them. **Stop Team** clears pending work and stops active turns.
+
+Agents must accept local MCP programs. The `otrion-team` MCP server gives each agent its role instructions when it connects. If the agent may ignore or truncate them, Otrion also includes them in the first prompt.
+
+The conductor calls `delegate` with a worker profile and assignment. Use `dependsOn` to name earlier tasks and `files` to list workspace-relative paths or globs the worker may edit. Omitting `files` claims the whole workspace. `files: []` declares read-only work. The conductor can also `stop` and `retry` tasks. Team members use `status` and `message` to coordinate.
+
+By default (`report: 'batch'`), the conductor receives successful results together once all tasks assigned in the same turn finish, including automatic reviews and fixes. With `report: 'each'`, a task reports after its own review and fixes, without waiting for other tasks. Failures, interruptions, blockers and messages bypass the batch. Stopping a task alone does not start a conductor turn. Updates accumulate while the conductor is busy. Steering can deliver messages during a turn when supported. Approval requests stay with you.
 
 **Parallel tasks** allows one to eight simultaneous assignments, with four by default and up to 24 member sessions per team. Queued work starts as slots and prerequisites become available. **Fix review findings automatically** sends findings back to the original worker and asks the reviewer to check again, up to the selected limit of one to three repairs. A failed or inconclusive review blocks dependent tasks.
 
@@ -215,7 +221,7 @@ To offer a local stdio MCP program, set `otrion.chat.stdioMcpServers` in **User 
 
 | Location | Purpose |
 | --- | --- |
-| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` is the background service, `orchestration.ts` holds the team logic, and `teamMcp.ts` is the MCP program a conductor runs. The desktop build compiles its TypeScript sources. |
+| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` is the background service, `orchestration.ts` holds the team logic, and `teamMcp.ts` is the MCP program each team agent runs. The desktop build compiles its TypeScript sources. |
 | `extensions/otrion-*/` | Add product features as extensions. For example, a model provider can live in its own extension, and a chat interface can use the VS Code Chat API. If an extension gains package dependencies, register it in the root `pnpm-workspace.yaml` and update the lockfile. |
 | `product.json` | Configure the application name, data directories, URL scheme, and platform-specific application identifiers. |
 | `src/vs/workbench/contrib/` | Add workbench UI that requires changes to the editor shell. Keep core changes in feature-specific commits so they are easier to review during upstream merges. |

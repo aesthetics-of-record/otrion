@@ -27,7 +27,8 @@ const catalog = [
 				title: { type: 'string', description: 'A few words that name the task, shown to the user.' },
 				task: { type: 'string', description: 'The complete instructions: the goal, the files or area, constraints, and what to report back.' },
 				profile: { type: 'integer', minimum: 1, maximum: 8, description: 'Worker profile number from the team brief. Defaults to 1.' },
-				files: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Workspace-relative paths or globs to edit. Overlapping shared tasks are serialized.' },
+				files: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Declare workspace-relative paths or globs the worker will edit. Pass [] for read-only work. Omitting files claims the whole workspace, so the worker runs alone or in isolation.' },
+				report: { type: 'string', enum: ['batch', 'each'], default: 'batch', description: 'By default, receive results together once all tasks delegated this turn settle. Choose each to receive this result as soon as the task settles if you need it before the rest finish.' },
 				dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier member names that must complete first.' },
 				workspaceOf: { type: 'string', description: 'For review, wait for this worker and inspect its workspace.' },
 				isolated: { type: 'boolean', description: 'In auto mode only, request a new Git worktree or explicitly use the shared workspace.' },
@@ -77,6 +78,17 @@ const catalog = [
 ];
 
 const tools = roles.length ? catalog : catalog.filter(tool => tool.name === 'status' || tool.name === 'message');
+
+/** Read the session brief once at initialization. Older windows only write connection details. */
+async function sessionInstructions(): Promise<string> {
+	try {
+		const { instructions } = JSON.parse(await readFile(addressFile, 'utf8'));
+		if (typeof instructions === 'string' && instructions.trim()) { return instructions; }
+	} catch { /* The window may be reloading. */ }
+	return roles.length
+		? 'Delegate implementation to workers, even for small changes. End your turn after delegating. Results arrive in batches. Do not poll.'
+		: 'Use status and message to coordinate with teammates. Do not poll.';
+}
 
 interface Answer {
 	text: string;
@@ -140,7 +152,7 @@ async function receive(line: string) {
 				protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
 				capabilities: { tools: {} },
 				serverInfo: { name: 'otrion-team', title: 'Otrion Team', version: '1.0.0' },
-				instructions: roles.length ? 'Delegate to your team. Reports arrive as tasks finish.' : 'Use status and message to coordinate with teammates. Do not poll.',
+				instructions: await sessionInstructions(),
 			} });
 			break;
 		case 'ping':
