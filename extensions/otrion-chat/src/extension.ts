@@ -10,7 +10,7 @@ import { SessionHistory } from './history';
 import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
 import { chatHtml } from './chatHtml';
-import { createSession, workspaceDirectory, type SessionNotice, type SessionRecord } from './chatSession';
+import { createSession, inSessionWorkspace, workspaceDirectory, type SessionNotice, type SessionRecord } from './chatSession';
 import { cachedGitState, gitState, type GitState } from './gitState';
 import { BackgroundAgents } from './backgroundAgents';
 import type { AgentTransport } from './agentTransport';
@@ -304,6 +304,11 @@ export function activate(context: vscode.ExtensionContext) {
 		const transcript = unloaded.get(record.id);
 		return { ...rest, messages: [], rows: messages.length || transcript?.rows, preview: firstPrompt(messages) ?? transcript?.preview };
 	}
+	/** New tabs use their current folder until the agent records a working directory. */
+	function historyDirectory(record: SessionRecord) {
+		const cwd = record.cwd ?? tabs.get(record.id)?.cwd;
+		return inSessionWorkspace(context, cwd) ? cwd : undefined;
+	}
 	function historyItems(source: SessionHistory) {
 		const known = new Map([...records.values()].filter(record => record.remoteId).map(record => [record.agent + '/' + record.remoteId, record]));
 		// The sessions of team members open from their conductor's session.
@@ -315,8 +320,10 @@ export function activate(context: vscode.ExtensionContext) {
 			for (const record of records.values()) {
 				if (record.member || !enabledAgents.has(record.agent) || (!tabs.has(record.id) && !hasTranscript(record))
 					|| (record.remoteId && source.entries.has(record.agent + '/' + record.remoteId))) { continue; }
+				const cwd = historyDirectory(record);
+				if (!cwd) { continue; }
 				items.push({ id: record.id, label: title(record), agent: record.agent, detail: agents[record.agent].name,
-					cwd: record.cwd ?? '', updatedAt: record.updatedAt, active: record.id === active });
+					cwd, updatedAt: record.updatedAt, active: record.id === active });
 			}
 		}
 		items.sort((a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0) || a.id.localeCompare(b.id));
@@ -791,7 +798,7 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (!editorId && message.type === 'openHistory') {
 				const record = records.get(message.id);
-				if (record && allowed(record.agent) && vscode.workspace.isTrusted) { open(record.id); }
+				if (record && allowed(record.agent) && vscode.workspace.isTrusted && historyDirectory(record)) { open(record.id); }
 				else { openHistory(message.id, message.sidebar ? sidebar : message.home ? recent : history); }
 				history.dispose();
 				return;
@@ -949,12 +956,15 @@ export function activate(context: vscode.ExtensionContext) {
 		void view?.webview.postMessage({ type: 'refreshIcons' });
 		for (const panel of editors.values()) { void panel.webview.postMessage({ type: 'refreshIcons' }); }
 	}));
-	context.subscriptions.push(store.onAuthChange(agent => {
+	function resetHistory() {
 		history.dispose();
 		recent.dispose();
 		publishSidebar = undefined;
 		sidebar.dispose();
 		void view?.webview.postMessage({ type: 'dismissHistory' });
+	}
+	context.subscriptions.push(store.onAuthChange(agent => {
+		resetHistory();
 		for (const [id, session] of tabs) {
 			if (records.get(id)?.agent === agent) { session.invalidateAuth(); }
 		}
@@ -979,6 +989,8 @@ export function activate(context: vscode.ExtensionContext) {
 	vscode.commands.registerCommand('_otrion.chat.stopForUpdate', () => background.stopForUpdate()),
 	vscode.commands.registerCommand('otrion.chat.closeTab', close),
 	vscode.workspace.onDidChangeWorkspaceFolders(() => {
+		resetHistory();
+		void refreshHome();
 		for (const tab of tabs.values()) { tab.snapshot(); }
 		refreshGitViews();
 	}),
