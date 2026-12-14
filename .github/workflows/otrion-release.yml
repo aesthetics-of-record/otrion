@@ -99,6 +99,10 @@ jobs:
       - name: Package for the native target
         shell: bash
         run: bash scripts/otrion/package-release.sh
+      - name: Exercise the Windows background update and relaunch path
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/otrion/windows-update.test.ps1
       - name: Sign and notarize the macOS update package
         if: runner.os == 'macOS'
         env:

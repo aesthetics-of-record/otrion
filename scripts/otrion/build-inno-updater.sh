@@ -8,8 +8,9 @@ cd "$(dirname "$0")/../.."
 updater=$1
 test -f "$updater"
 
-# microsoft/inno-updater 0.26.0, the release of build/win32/inno_updater.exe (same Cargo.lock), built with its Rust version.
-commit=04da21f70a88830f46fbff540276b25aec9959ae
+# Otrion uses stock Electron and stages the entire app under {app}\_.
+# Pin the last revision with this layout. 0.26.0 requires a versioned Electron build and new_Otrion.exe.
+commit=06b0d21b2fd43af8e8b8d363eb8b5bec07a508ed
 toolchain=1.88.0
 target=i686-pc-windows-msvc
 
@@ -29,6 +30,8 @@ const source = process.argv[2];
 const { nameLong: name, applicationName } = JSON.parse(readFileSync('product.json', 'utf8'));
 const edits = {
   'src/main.rs': [
+    // Leave unrelated files in the installation root alone during the legacy directory swap.
+    ['if entry_name == update_folder_name {', 'if entry_name == update_folder_name || !root_path.join(update_folder_name).join(entry_name).try_exists()? {'],
     ['"Failed to install Visual Studio Code update.', `"Failed to install ${name} update.`],
     ['message_box(&msg, "Visual Studio Code",', `message_box(&msg, "${name}",`],
     ['"vscode-inno-updater-{:?}.log"', `"${applicationName}-inno-updater-{:?}.log"`],
