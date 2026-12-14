@@ -1326,7 +1326,7 @@
                     },
                     {
                         "key": "default",
-                        "value": "Enable automatic update checks. Code will check for updates automatically and periodically."
+                        "value": "Enable automatic update checks. This application will check for updates automatically and periodically."
                     }
                 ]
             },

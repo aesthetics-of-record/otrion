@@ -1,4 +1,4 @@
 * text=auto eol=lf
 
-# Enable Git LFS for SQLite database files
-*.sqlite filter=lfs diff=lfs merge=lfs -text
+# Otrion stores the simulation cache *.sqlite files as Git LFS pointer text, without the LFS filter.
+# Its GitHub repository has no LFS objects, so the filter made clones with Git LFS installed fail.
