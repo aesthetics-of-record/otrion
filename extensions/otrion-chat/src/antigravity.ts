@@ -67,7 +67,13 @@ export async function configureAntigravityKeyProfile(storeRoot: string, home = h
 	try {
 		const temp = path.join(staging, 'settings.json');
 		await writeFile(temp, JSON.stringify({ modelProvider: 'gemini' }), { mode: 0o600 });
-		await rename(temp, settings);
+		// Parallel workers may initialize the same profile. On Windows a reader of
+		// the winning file can prevent the second rename even after it succeeds.
+		try { await rename(temp, settings); }
+		catch (error) {
+			if (error.code !== 'EPERM' && error.code !== 'EEXIST') { throw error; }
+			await access(settings);
+		}
 	} finally { await rm(staging, { recursive: true, force: true }); }
 	return profile;
 }

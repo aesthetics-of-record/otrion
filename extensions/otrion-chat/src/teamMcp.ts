@@ -1,7 +1,7 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
 /**
- * The MCP server that gives a conductor its team tools. The conductor's agent starts it and talks
+ * The MCP server that gives a session its team tools. The session's agent starts it and talks
  * to it over stdio. Each tool call goes to the Otrion window that holds the session. That window
  * can change while this process runs, so its address is read from a file for every call.
  */
@@ -11,33 +11,38 @@ import { readFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 
-const [addressFile, session, roleList = 'worker'] = process.argv.slice(2);
-const roles = roleList.split(',');
+const [addressFile, session, roleList = ''] = process.argv.slice(2);
+const roles = roleList.split(',').filter(Boolean);
 const reviewed = roles.includes('reviewer');
 
-const tools = [
+const catalog = [
 	{
 		name: 'delegate',
 		description: 'Hands a task to a new team member' + (reviewed ? ': a worker that carries it out, or the reviewer that checks finished work' : ', a worker that carries it out')
-			+ '. The member works in this folder in its own session and does not see your conversation, so the task must say everything it needs. Returns at once. '
-			+ 'The reports of all working members arrive together in a later message, so end your turn after delegating instead of waiting.',
+			+ '. Give complete instructions. Returns the member name. Work queues automatically. End your turn after delegating. Reports arrive when ready.',
 		inputSchema: {
 			type: 'object',
 			properties: {
 				role: { type: 'string', enum: roles, description: 'Who gets the task.' },
 				title: { type: 'string', description: 'A few words that name the task, shown to the user.' },
 				task: { type: 'string', description: 'The complete instructions: the goal, the files or area, constraints, and what to report back.' },
+				profile: { type: 'integer', minimum: 1, maximum: 8, description: 'Worker profile number from the team brief. Defaults to 1.' },
+				files: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Workspace-relative paths or globs to edit. Overlapping shared tasks are serialized.' },
+				dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier member names that must complete first.' },
+				workspaceOf: { type: 'string', description: 'For review, wait for this worker and inspect its workspace.' },
+				isolated: { type: 'boolean', description: 'In auto mode only, request a new Git worktree or explicitly use the shared workspace.' },
 			},
 			required: ['role', 'title', 'task'],
 		},
 	},
 	{
 		name: 'message',
-		description: 'Sends a follow-up to a team member that has finished, such as a correction or the next step. The member still knows its earlier work. Returns at once, and its report arrives in a later message.',
+		description: 'Coordinate directly with a teammate or ask the conductor a question. Returns without waiting for a response.',
 		inputSchema: {
 			type: 'object',
 			properties: {
-				member: { type: 'string', description: 'The member\'s name, such as worker-1.' },
+				member: { type: 'string', description: 'The recipient, such as worker-1 or conductor.' },
+				behavior: { type: 'string', enum: ['queue', 'steer'], description: 'Queue after the current turn (default), or steer now if supported.' },
 				text: { type: 'string', description: 'What the member should do next.' },
 			},
 			required: ['member', 'text'],
@@ -50,14 +55,28 @@ const tools = [
 	},
 	{
 		name: 'stop',
-		description: 'Stops a team member that is working.',
+		description: 'Stops a running, queued or blocked assignment.',
 		inputSchema: {
 			type: 'object',
 			properties: { member: { type: 'string', description: 'The member\'s name, such as worker-1.' } },
 			required: ['member'],
 		},
 	},
+	{
+		name: 'retry',
+		description: 'Retry a failed, stopped or interrupted task in a fresh session, optionally assigning another worker profile.',
+		inputSchema: {
+			type: 'object',
+			properties: {
+				member: { type: 'string', description: 'The member whose task to retry.' },
+				profile: { type: 'integer', minimum: 1, maximum: 8, description: 'Optional replacement worker profile number.' },
+			},
+			required: ['member'],
+		},
+	},
 ];
+
+const tools = roles.length ? catalog : catalog.filter(tool => tool.name === 'status' || tool.name === 'message');
 
 interface Answer {
 	text: string;
@@ -121,7 +140,7 @@ async function receive(line: string) {
 				protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18',
 				capabilities: { tools: {} },
 				serverInfo: { name: 'otrion-team', title: 'Otrion Team', version: '1.0.0' },
-				instructions: 'Tools of a conductor in Otrion. `delegate` hands a task to a team member and returns at once. The reports of the members arrive in a later message.',
+				instructions: roles.length ? 'Delegate to your team. Reports arrive as tasks finish.' : 'Use status and message to coordinate with teammates. Do not poll.',
 			} });
 			break;
 		case 'ping':
@@ -142,7 +161,7 @@ async function receive(line: string) {
 }
 
 if (!addressFile || !session) {
-	process.stderr.write('Otrion starts this program for a conductor session.\n');
+	process.stderr.write('Otrion starts this program for a team session.\n');
 	process.exit(2);
 }
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });

@@ -150,23 +150,29 @@ In the composer’s **+** menu, **Workspace** lists the folders of the window an
 
 ### Orchestrators
 
-An orchestrator is a team of agents that share one session. Set one up in **Otrion Settings → Orchestrators**: name it, then choose the agent, model and permission mode for each role. **Default** starts a role the way your own chats with that agent start. The model and permission menus list what the agent offered when it last connected on this host. **Reload Options** asks the agents again.
+Set up a team in **Otrion Settings → Orchestrators**. Choose the agent, model and permission mode for each role. Add up to eight worker profiles and briefly describe when to use each one. **Default** starts a role the way your own chats with that agent start. **Reload Options** refreshes the model and permission menus. A session keeps its original settings when you edit a preset.
 
 | Role | What it does |
 | --- | --- |
 | Conductor | Talks to you, plans the work and hands tasks to the team. |
 | Worker | Carries out a task. Several workers can run at once. |
-| Reviewer | Checks finished work when the conductor asks. Optional. |
+| Reviewer | Checks finished work on request or after each worker finishes. Optional. Choose a read-only mode if supported. |
 
-In chat, choose the orchestrator under **New Session** (+). The session opens with the conductor, and a team bar above the conversation lists every member with its state. Select a member to read its conversation, answer its approval requests or send it a message yourself. **Stop Team** stops the members that are working.
+Choose the team under **New Session** (+). Expand the sidebar header to see assignments, time, reported token usage or context occupancy, and outstanding decisions. Team time counts simultaneous turns once. Select a task to read the conversation, answer requests or send a follow-up. Open **…** for its file scope, dependencies, changes and controls. Retry failed, stopped or interrupted tasks in a fresh session, or explicitly reassign them to another profile. Earlier attempts remain readable. **Stop Team** clears pending work and stops active turns.
 
-The conductor receives four tools from a local MCP program that Otrion attaches to its session: `delegate`, `message`, `status` and `stop`. Each call returns at once. When every member it is waiting for has finished, the conductor receives one **Team report** with their results and continues from there. Members you stop yourself are reported with the next report and do not start a new conductor turn.
+Agents must accept local MCP programs. The conductor calls `delegate` with a worker profile, assignment, file paths or globs, and optional earlier task names in `dependsOn`. It can also `stop` and `retry` work. Members and the conductor use `status` and `message` to coordinate. Messages wait for the current turn by default. Steering can deliver them during a turn when supported. The conductor receives **Team report** updates as workers finish. Reports accumulate while the conductor is busy. Approval requests stay with the user.
 
-- Members work in the conductor’s folder and share its files. Ask the conductor to keep tasks from overlapping.
-- A team runs at most four members at a time and 24 in total. Members cannot delegate further.
-- Approval requests from a member appear in that member’s conversation, and its tab in the team bar shows that it needs input. The conductor cannot approve them.
-- A session keeps the roles it started with. Editing or deleting an orchestrator affects new sessions only.
-- The conductor’s agent must accept local MCP programs for the session. The team works while a window of the workspace is open.
+**Parallel tasks** allows one to eight simultaneous assignments, with four by default and up to 24 member sessions per team. Queued work starts as slots and prerequisites become available. **Fix review findings automatically** sends findings back to the original worker and asks the reviewer to check again, up to the selected limit of one to three repairs. A failed or inconclusive review blocks dependent tasks.
+
+| Workspace | Behavior |
+| --- | --- |
+| Shared folder (default) | Overlapping declared edit scopes run in sequence. Otrion also checks edit paths reported by ACP. This cannot prevent arbitrary writes by an external tool. Shared previews can include existing edits. |
+| Automatic | Independent overlapping edits can run in separate Git worktrees. The conductor can explicitly request a shared or isolated folder. |
+| Git worktrees | Workers use detached checkouts on the workspace host. Independent tasks start at HEAD. Dependent tasks also receive the current tracked and non-ignored untracked changes, including unrelated edits. Reviewers can inspect their worker’s checkout. |
+
+Isolation requires Git and a commit. Use **View changes** before **Apply changes**. Applying leaves unstaged edits in the project and releases dependent tasks. Conflicting edits require manual resolution. Use **Open folder** for large patches (over 16 MB) or submodules. **Discard worktree** removes the checkout including unapplied files after confirmation. Worktrees isolate edits but share Git history and host permissions.
+
+For a sidebar smoke test after compiling the extension and bundling its webview, run `node scripts/otrion/check-team-ui.mjs` with Playwright Chromium installed. Pass a directory to save screenshots.
 
 ### Background sessions and notifications
 

@@ -36,7 +36,7 @@ async function service(run, timing = {}) {
 		const last = await DaemonClient.open(storage, false, script);
 		await last?.shutdown('test');
 		for (const client of clients) { client.dispose(); }
-		await fs.rm(storage, { recursive: true, force: true });
+		await fs.rm(storage, { recursive: true, force: true, maxRetries: 6 });
 	}
 }
 

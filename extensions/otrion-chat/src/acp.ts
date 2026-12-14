@@ -83,7 +83,12 @@ export interface AccountQuota {
 	balance?: { amount: number; currency: string };
 }
 
-interface AcpResult {
+export interface PromptResult {
+	stopReason?: string;
+	usage?: { totalTokens?: number; inputTokens?: number; outputTokens?: number };
+}
+
+interface AcpResult extends PromptResult {
 	data?: { name: string; authStatus?: string; tools?: Record<string, unknown>; toolsError?: unknown; serverCapabilities?: unknown; runtimeStatus?: string }[];
 	account?: { type: string; planType?: string } | null;
 	rateLimits?: RateLimits;
@@ -98,7 +103,6 @@ interface AcpResult {
 	agentCapabilities?: { promptCapabilities?: { image?: boolean; embeddedContext?: boolean }; loadSession?: boolean; mcpCapabilities?: { http?: boolean }; sessionCapabilities?: { list?: object; close?: object; title?: object; fork?: object; delete?: object; additionalDirectories?: object } };
 	protocolVersion?: number;
 	sessionId?: string;
-	stopReason?: string;
 }
 
 interface PendingRequest {
@@ -183,7 +187,7 @@ export class AcpClient {
 	}
 
 	/** The turn that was running when the agent was parked, when this client resumed one. */
-	resumedPrompt?: Promise<{ stopReason?: string }>;
+	resumedPrompt?: Promise<PromptResult>;
 
 	/**
 	 * Stops handling the agent without stopping it, and leaves it with the background service for

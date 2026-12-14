@@ -26,9 +26,18 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<div id="chat-loading" role="status"><img src="${resource(media, 'orbit.svg')}" width="32" height="32" alt=""><span>Loading chat…</span></div>
 	<div id="chat-column">
 	<nav id="team-bar" aria-label="Team" hidden>
-		<span id="team-name"></span>
-		<div id="team-members" role="tablist" aria-label="Team sessions"></div>
-		<button type="button" id="team-stop" title="Stop Team" aria-label="Stop Team" hidden><span class="square"></span></button>
+		<div class="team-heading">
+			<button type="button" id="team-toggle" aria-controls="team-panel" aria-expanded="true">
+				${icon('m9 6 6 6-6 6')}
+				<span id="team-name"></span><span id="team-summary" role="status"></span>
+			</button>
+			<button type="button" id="team-stop" title="Stop Team" aria-label="Stop Team" hidden><span class="square"></span></button>
+		</div>
+		<div id="team-progress" aria-hidden="true"></div>
+		<div id="team-panel">
+			<div id="team-stats"></div>
+			<div id="team-members" role="group" aria-label="Team sessions"></div>
+		</div>
 	</nav>
 	<main id="thread" hidden>
 		<section id="welcome" aria-label="New conversation">

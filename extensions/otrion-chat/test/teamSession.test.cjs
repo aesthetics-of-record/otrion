@@ -48,8 +48,11 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 	else if (method === 'session/new') {
 		const server = params.mcpServers.find(entry => entry.name === 'otrion-team');
 		if (server) {
-			tools = start(server);
-			await tools('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } });
+			const request = start(server);
+			await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } });
+			const names = (await request('tools/list', {})).tools.map(tool => tool.name);
+			if (names.includes('delegate')) { tools = request; }
+			else if (names.sort().join() !== 'message,status') { throw new Error('Unexpected teammate tools'); }
 		}
 		send({ id, result: { sessionId: 's1', modes: { currentModeId: mode, availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'read', name: 'Read Only' }] } } });
 	} else if (method === 'session/set_mode') {
@@ -67,7 +70,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 		} else {
 			say('Heard from ' + text.match(/^### .*$/gm).join(' and '));
 		}
-		send({ id, result: { stopReason: 'end_turn' } });
+		send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 120, size: 1000 } } });
+		send({ id, result: { stopReason: 'end_turn', usage: { totalTokens: 20 } } });
 	}
 });`;
 
@@ -116,7 +120,7 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 	function mount(record) {
 		records.set(record.id, record);
 		tabs.set(record.id, createSession(context, store, record, () => {}, () => {}, {
-			tools: async () => record.team ? [await server.tools(record.id, memberRoles(record.team))] : [],
+			tools: async () => [await server.tools(record.id, record.team ? memberRoles(record.team) : [])],
 			turnEnded: end => hub.turnEnded(record.id, end),
 		}));
 	}
@@ -124,17 +128,23 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 		const team = { name: 'Feature team', conductor: { agent: 'claude' }, worker: { agent: 'codex', mode: 'auto' }, reviewer: { agent: 'grok', mode: 'read' } };
 		mount({ id: 'conductor', agent: 'claude', pendingFirstPrompt: true, messages: [], team });
 		void tabs.get('conductor').send([{ type: 'text', text: 'Ship part A' }]);
-		await until(() => records.get('conductor').messages.length === 4 && !tabs.get('conductor').busy, 'the conductor to hear from its team');
+		await until(() => membersOf('conductor').length === 2 && membersOf('conductor').every(row => row.member.reported)
+			&& !tabs.get('conductor').busy && records.get('conductor').messages.some(row => row.text.includes('### reviewer-1')), 'the conductor to hear from its team');
 		const rows = id => records.get(id).messages.map(row => [row.role, plainPrompt(row.text)]);
+		const conversation = rows('conductor');
+		const reports = conversation.slice(2).filter(([role]) => role === 'Claude Code').map(([, text]) => text).join('\n');
+		assert.match(reports, /### worker-1 · Build A — finished/);
+		assert.match(reports, /### reviewer-1 · Review A — finished/);
+		assert.equal(records.get('conductor').tokens, conversation.length / 2 * 20);
+		assert.equal(records.get('worker-1').contextTokens, 120);
 		assert.deepStrictEqual({
-			conductor: rows('conductor'), worker: rows('worker-1'), reviewer: rows('reviewer-1'),
+			conductor: conversation.slice(0, 3), worker: rows('worker-1'), reviewer: rows('reviewer-1'),
 			states: membersOf('conductor').map(record => [record.member.name, record.member.state, record.member.reported]),
 			// What a role is set up with stays out of how the user's own chats start.
 			preferences: [...remembered.keys()].filter(key => key.startsWith('sessionOptions.')),
 			offered: remembered.get('agentOptions.v1.codex'),
 		}, {
-			conductor: [['You', 'Ship part A'], ['Claude Code', 'Delegated.'], ['You', 'Team report'],
-				['Claude Code', 'Heard from ### worker-1 · Build A — finished and ### reviewer-1 · Review A — finished']],
+			conductor: [['You', 'Ship part A'], ['Claude Code', 'Delegated.'], ['You', 'Team report']],
 			worker: [['You', 'Build part A.'], ['Codex', 'Did "Build part A." in auto mode.']],
 			reviewer: [['You', 'Review part A.'], ['Grok Build', 'Did "Review part A." in read mode.']],
 			states: [['worker-1', 'done', true], ['reviewer-1', 'done', true]],
@@ -146,6 +156,6 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 		server.dispose();
 		hooks.deregister();
 		delete globalThis.__otrionTestVscode;
-		await fs.rm(storage, { recursive: true, force: true });
+		await fs.rm(storage, { recursive: true, force: true, maxRetries: 6 });
 	}
 });

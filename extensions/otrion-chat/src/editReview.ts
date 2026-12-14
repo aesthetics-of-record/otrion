@@ -27,6 +27,13 @@ function snapshot(file: vscode.Uri, text: string) {
 	return file.with({ scheme, query: id });
 }
 
+/** Show a read-only patch. A shared folder can include the user's own edits. */
+export async function reviewPatch(member: string, content: string, isolated: boolean) {
+	const label = member + (isolated ? ' (worktree)' : ' (shared changes)') + '.diff';
+	const uri = snapshot(vscode.Uri.from({ scheme, path: '/' + label }), content);
+	await vscode.window.showTextDocument(uri, { preview: true, preserveFocus: true });
+}
+
 async function currentText(file: vscode.Uri) {
 	try {
 		return (await vscode.workspace.openTextDocument(file)).getText();
