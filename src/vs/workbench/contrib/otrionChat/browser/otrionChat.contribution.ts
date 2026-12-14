@@ -20,12 +20,17 @@ import { localize, localize2 } from '../../../../nls.js';
 import { Action2, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
+import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { IProductService } from '../../../../platform/product/common/productService.js';
 import { ActiveAuxiliaryContext, ResourceContextKey } from '../../../common/contextkeys.js';
+import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
+import { OtrionChatNotifications } from './otrionChatNotifications.js';
+import { confirmStoppingSessions, IRunningSession, validRunningSessions } from './otrionChatSessionsDialog.js';
 
 const chatViewId = 'otrion.chat';
 /** Registered by the Otrion Chat extension. Reveals the composer after adding the given line ranges of a file. */
@@ -310,3 +315,19 @@ class AddToChatHint extends Disposable implements IEditorContribution {
 }
 
 registerEditorContribution(AddToChatHint.ID, AddToChatHint, EditorContributionInstantiation.AfterFirstRender);
+registerWorkbenchContribution2(OtrionChatNotifications.ID, OtrionChatNotifications, WorkbenchPhase.AfterRestored);
+
+// The Otrion Chat extension asks this when the background service of another version of the product
+// still runs sessions. That service cannot be used by this version, so it has to stop first.
+CommandsRegistry.registerCommand('_otrion.chat.confirmOutdatedService', (accessor: ServicesAccessor, sessions: IRunningSession[]) => {
+	const running = validRunningSessions(sessions);
+	const product = accessor.get(IProductService).nameShort;
+	return confirmStoppingSessions(accessor.get(IDialogService), running, {
+		message: localize('otrionChat.outdated.message', "Stop the agent sessions from another version of {0}?", product),
+		detail: running.length === 1
+			? localize('otrionChat.outdated.oneSession', "{0} was updated while an agent session was running in the background. It has to stop before this version can keep sessions running in the background:", product)
+			: localize('otrionChat.outdated.manySessions', "{0} was updated while {1} agent sessions were running in the background. They have to stop before this version can keep sessions running in the background:", product, running.length),
+		note: localize('otrionChat.outdated.consequence', "Responses in progress are lost. Your conversations are saved, and you can continue them here."),
+		primaryButton: localize({ key: 'otrionChat.outdated.stop', comment: ['&& denotes a mnemonic'] }, "&&Stop Sessions"),
+	});
+});

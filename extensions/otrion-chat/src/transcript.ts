@@ -4,6 +4,7 @@ import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import type { SessionUpdate } from './acp';
+import { plainPrompt } from './orchestration';
 
 export interface ContentBlock {
 	type: string;
@@ -71,7 +72,8 @@ export interface ChatMessage {
 }
 
 export function firstPrompt(messages: readonly ChatMessage[]) {
-	return messages.find(m => m.role === 'You')?.text.split(/\r?\n/)[0].slice(0, 80) || undefined;
+	const prompt = messages.find(m => m.role === 'You')?.text;
+	return prompt === undefined ? undefined : plainPrompt(prompt).trim().split(/\r?\n/)[0].slice(0, 80) || undefined;
 }
 
 const limit = 32000;

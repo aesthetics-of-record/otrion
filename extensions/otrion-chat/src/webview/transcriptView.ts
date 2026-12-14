@@ -49,11 +49,13 @@ function formatted(text: string) {
 
 /** Render a message, showing mentioned files and folders as the same chips the composer uses. */
 function messageContent(row: TranscriptRow) {
+	// Team instructions that went out with a prompt stay out of sight.
+	const shown = (text: string) => row.role === 'You' ? teamPrompt(text).text : text;
 	const links = row.parts?.filter(part => part.type === 'resource_link');
-	if (!row.parts || !links?.length) { return formatted(row.text); }
+	if (!row.parts || !links?.length) { return formatted(shown(row.text)); }
 	let index = 0;
 	const source = row.parts.map(part => part.type === 'text' ? part.text : '\uE000' + index++ + '\uE001').join('');
-	const fragment = formatted(source);
+	const fragment = formatted(shown(source));
 	const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
 	const nodes: Text[] = [];
 	while (walker.nextNode()) { nodes.push(walker.currentNode as Text); }
@@ -479,8 +481,14 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		renderEditRow(row, message, edits);
 		return;
 	}
-	if (row.dataset.view === 'edit') {
+	const team = message.role === 'You' && !message.kind ? teamPrompt(message.text) : undefined;
+	if (team?.report !== undefined) {
+		renderTeamReport(row, team.report);
+		return;
+	}
+	if (row.dataset.view) {
 		delete row.dataset.view;
+		delete row.dataset.report;
 		row.replaceChildren();
 	}
 	if (message.kind) {
@@ -538,6 +546,8 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 	} else {
 		if (previous && !previous.kind && previous.text === message.text && previous.role === message.role && !message.artifacts?.length && !previous.artifacts?.length) { return; }
 		row.className = message.role === 'You' ? 'user' : message.role === 'Connection' ? 'error' : 'assistant';
+		// A team member reads its conductor's messages where a chat has the user's.
+		row.classList.toggle('from-conductor', !!team?.fromConductor);
 		const body = document.createElement('div');
 		body.className = 'message-body markdown-body';
 		if (row.className === 'error') {
@@ -554,7 +564,12 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 				row.firstElementChild!.replaceWith(body);
 			} else {
 				row.replaceChildren(body);
-				if (message.text) { row.append(copyButton('Copy as Markdown', () => rowModels.get(row)!.text)); }
+				if (message.text) {
+					row.append(copyButton('Copy as Markdown', () => {
+						const model = rowModels.get(row)!;
+						return model.role === 'You' ? teamPrompt(model.text).text : model.text;
+					}));
+				}
 			}
 		}
 		appendArtifacts(body, message);

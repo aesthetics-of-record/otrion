@@ -34,3 +34,15 @@
 	color: var(--vscode-keybindingLabel-foreground);
 	font-size: var(--vscode-fontSize-label1);
 }
+
+/* The dialog that asks before running agent sessions are stopped */
+.monaco-dialog-box .dialog-message-body .otrion-chat-sessions-list ul {
+	margin: var(--vscode-spacing-size80) 0 var(--vscode-spacing-size120);
+	line-height: 20px;
+}
+
+.monaco-dialog-box .dialog-message-body .otrion-chat-sessions-note p {
+	margin: 0;
+	color: var(--vscode-descriptionForeground);
+	line-height: 20px;
+}

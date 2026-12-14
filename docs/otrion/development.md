@@ -41,6 +41,8 @@ Packaged Otrion builds with the updater check GitHub Releases for a newer stable
 
 Install the first updater-enabled release from GitHub. Source runs through `scripts/code.sh` use the same Otrion display name and a separate development profile. Test the update flow with packaged builds. [GitHub Releases](https://github.com/aesthetics-of-record/otrion/releases)
 
+An update stops every agent session and the background service. When sessions are still running, Otrion lists them and asks before it restarts or quits. **Not Now** keeps them running and postpones the update. The Windows installer and uninstaller show the same notice when the background service is running and stop it after you confirm. After an update that Otrion did not install itself, the first window of the new version asks before it stops sessions the earlier version left running.
+
 On Linux, older payloads stay under `.otrion-versions/` so other running instances can finish using them. After closing all instances, you can remove unused versions. Keep the directory referenced by `current`. Portable user data lives in `Otrion/data/`.
 
 ## Remote SSH
@@ -97,7 +99,7 @@ In a Remote SSH window, Otrion runs agents on the connected Windows, macOS, or L
 
 ## Chat in the right sidebar
 
-Open a trusted local folder and run `Otrion: Open Agent Chat` from the Command Palette. Choose **New Session** (+) in the title bar, then select an enabled agent. Opening a new chat connects to the enabled agent and loads its current mode and model into the composer. Open the model menu to choose a model, reasoning level or Fast mode from the options the agent advertises for this session. Select the mode button to change the session mode. Changing models refreshes the available options. Select the context ring to see the workspace and the most recent token usage reported by the agent. Press Enter to send or Shift+Enter for a new line. The session uses the first workspace folder. An empty window uses a folder in Otrion Chat’s local storage.
+Open a trusted local folder and run `Otrion: Open Agent Chat` from the Command Palette. Choose **New Session** (+) in the title bar, then select an enabled agent. Opening a new chat connects to the enabled agent and loads its current mode and model into the composer. Open the model menu to choose a model, reasoning level or Fast mode from the options the agent advertises for this session. Select the mode button to change the session mode. Changing models refreshes the available options. Select the context ring to see the workspace and the most recent token usage reported by the agent. Press Enter to send or Shift+Enter for a new line. A session works in one workspace folder: the folder of the file in the active editor, or the first folder. In a window with several folders, the folder name beside the model opens the workspace list, where you can choose another folder until you send the first message. An empty window uses a folder in Otrion Chat’s local storage.
 
 When a workspace opens, the chat sidebar starts on its home screen. Previously open tabs with unsent drafts remain available and reconnect when selected. The home screen shows up to five recent conversations and a **New chat** button. Select a conversation to resume it, or choose an agent to start a new one.
 
@@ -128,7 +130,6 @@ Open **Otrion Settings → Agents → Compare agent features** to query enabled 
 | Fork | New tab | New tab | New tab | CLI terminal only |
 | Rename | Agent | Agent | Workspace alias | Workspace alias |
 | Remove from history | Archive via ACP v1 | Delete via ACP | CLI account only | CLI |
-| Additional working folders | ACP | ACP | ACP | Not advertised |
 | HTTP MCP servers | ACP | ACP | ACP | ACP |
 | Local MCP programs | Configurable | Configurable | Configurable | Configurable |
 | Steer active reply | Supported | Supported | Queue only | Queue only |
@@ -139,13 +140,39 @@ When the agent announces a child session, expand its **Subagent** row to follow 
 
 Fork leaves the original conversation in place. Codex releases its process first to avoid a writer conflict and reconnects when you return to the original tab. Grok's terminal fork requires the CLI account and a compatible session ID. Closing a tab keeps its saved conversation. Removing a conversation requires confirmation, including the working directory and agent session ID. The installed Codex v1 adapter archives the source. Other adapters or versions can permanently delete it. Otrion removes the workspace copy only after a successful response. Native deletion requires an exact UUID. Antigravity's isolated API key profile is excluded because its cleanup command cannot select that profile.
 
-In the composer’s **+** menu, **Workspace** lists the session’s primary directory and additional working folders. Select **+** beside **Workspace** to grant access to another folder on supported agents. Use **×** beside an extra folder to remove it from the session. The primary directory stays fixed. Open **+ → Plugins → Add MCP Server** to connect a trusted HTTP(S) endpoint for this session. Remove it with **×** under **This session**. This grants the agent additional access, reconnects the session and also applies to its forks. HTTP URLs are stored with workspace state. Use endpoints without secrets, embedded credentials, query strings or fragments. A folder mention in a prompt does not grant this access.
+In the composer’s **+** menu, **Workspace** lists the folders of the window and marks the one the session works in. Choose another folder before the first message to move the session there. After that the folder is fixed, so start a new session to work elsewhere. Select **+** beside **Workspace** to run **Add Folder to Workspace**. To let one agent work across several repositories, add their parent folder and choose it. Open **+ → Plugins → Add MCP Server** to connect a trusted HTTP(S) endpoint for this session. Remove it with **×** under **This session**. This grants the agent additional access, reconnects the session and also applies to its forks. HTTP URLs are stored with workspace state. Use endpoints without secrets, embedded credentials, query strings or fragments.
 
 **+ → Plugins** lists installed plugins and standalone MCP servers together. Open a plugin for its skills, servers and connection information. **Open in settings** shows the matching item for the agent. **Refresh** reads the CLI again. Only session-specific additions appear under **This session**.
 
 - Codex lists enabled and disabled servers, including plugin contributions. The list describes configuration and does not check live tool availability.
 - Claude Code checks server health when the list opens. The check can start approved local servers. If the adapter offers `/mcp`, open the plugin or standalone server in chat to insert a reconnect, enable or disable command into an empty composer. Review it before sending.
 - Antigravity and Grok Build can enable or disable their own servers after confirmation. This changes the CLI configuration outside Otrion. Grok’s **Detected** entries come from Grok plugins and workspace `.mcp.json` files. Manage those at their source. The Antigravity CLI cannot select the separate API key profile for these commands.
+
+### Orchestrators
+
+An orchestrator is a team of agents that share one session. Set one up in **Otrion Settings → Orchestrators**: name it, then choose the agent, model and permission mode for each role. **Default** starts a role the way your own chats with that agent start. The model and permission menus list what the agent offered when it last connected on this host. **Reload Options** asks the agents again.
+
+| Role | What it does |
+| --- | --- |
+| Conductor | Talks to you, plans the work and hands tasks to the team. |
+| Worker | Carries out a task. Several workers can run at once. |
+| Reviewer | Checks finished work when the conductor asks. Optional. |
+
+In chat, choose the orchestrator under **New Session** (+). The session opens with the conductor, and a team bar above the conversation lists every member with its state. Select a member to read its conversation, answer its approval requests or send it a message yourself. **Stop Team** stops the members that are working.
+
+The conductor receives four tools from a local MCP program that Otrion attaches to its session: `delegate`, `message`, `status` and `stop`. Each call returns at once. When every member it is waiting for has finished, the conductor receives one **Team report** with their results and continues from there. Members you stop yourself are reported with the next report and do not start a new conductor turn.
+
+- Members work in the conductor’s folder and share its files. Ask the conductor to keep tasks from overlapping.
+- A team runs at most four members at a time and 24 in total. Members cannot delegate further.
+- Approval requests from a member appear in that member’s conversation, and its tab in the team bar shows that it needs input. The conductor cannot approve them.
+- A session keeps the roles it started with. Editing or deleting an orchestrator affects new sessions only.
+- The conductor’s agent must accept local MCP programs for the session. The team works while a window of the workspace is open.
+
+### Background sessions and notifications
+
+Otrion runs agents in a background service, so a reply continues while a window reloads, switches workspace or closes. Reopen the workspace to continue the session, including a pending approval. Without a window, idle agents stop after five minutes and working or waiting agents after 24 hours. The service exits shortly after its last agent. Turn this off with **Otrion Settings → General → Keep sessions running in the background**.
+
+Otrion notifies you when an agent needs an approval or an answer, finishes a reply or stops with an error. Choose when under **Otrion Settings → General → Notifications**, and use **Send Test Notification** to check the system permission. macOS asks for permission on the first notification. Windows and Linux show notifications without asking. Selecting a notification opens its session.
 
 ### Agent plugins
 
@@ -180,7 +207,7 @@ To offer a local stdio MCP program, set `otrion.chat.stdioMcpServers` in **User 
 
 | Location | Purpose |
 | --- | --- |
-| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. The desktop build compiles its TypeScript sources. |
+| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` is the background service, `orchestration.ts` holds the team logic, and `teamMcp.ts` is the MCP program a conductor runs. The desktop build compiles its TypeScript sources. |
 | `extensions/otrion-*/` | Add product features as extensions. For example, a model provider can live in its own extension, and a chat interface can use the VS Code Chat API. If an extension gains package dependencies, register it in the root `pnpm-workspace.yaml` and update the lockfile. |
 | `product.json` | Configure the application name, data directories, URL scheme, and platform-specific application identifiers. |
 | `src/vs/workbench/contrib/` | Add workbench UI that requires changes to the editor shell. Keep core changes in feature-specific commits so they are easier to review during upstream merges. |
