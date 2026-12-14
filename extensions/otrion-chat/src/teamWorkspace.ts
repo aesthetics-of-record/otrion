@@ -4,6 +4,7 @@ import { isAbsolute, relative, sep } from 'node:path';
 import * as vscode from 'vscode';
 import type { SessionRecord } from './chatSession';
 import { reviewPatch } from './editReview';
+import { memberFiles } from './orchestration';
 import { applyWorktree, createWorktree, discardWorktree, sharedDiff, validateWorktree, worktreeDiff } from './teamWorktrees';
 
 /** One checkout can be used by successive attempts and by reviewers. Only its current worker owns it. */
@@ -85,7 +86,7 @@ export class TeamWorkspace {
 		const tree = member.worktree;
 		if (tree) { await validateWorktree(tree, cwd); }
 		if (action === 'diff') {
-			const content = tree ? await worktreeDiff(tree) : await sharedDiff(cwd, member.files ?? []);
+			const content = tree ? await worktreeDiff(tree) : await sharedDiff(cwd, memberFiles(member) ?? []);
 			if (!content.trim()) { void vscode.window.showInformationMessage('No changes to show.'); return; }
 			await reviewPatch(member.name, content, !!tree);
 			return;
@@ -128,6 +129,7 @@ export class TeamWorkspace {
 				if (!member.applied && !member.supersededBy) {
 					member.state = 'failed';
 					member.reason = 'Worktree discarded before applying changes.';
+					member.reported = false;
 				}
 			}
 		} finally {

@@ -24,8 +24,8 @@ const readline = require('node:readline');
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
 const say = text => send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
 let tools;
+let instructions;
 let mode = 'ask';
-let prompts = 0;
 function start(server) {
 	const child = spawn(server.command, server.args, { env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) }, stdio: ['pipe', 'pipe', 'inherit'] });
 	const waiting = new Map();
@@ -49,7 +49,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 		const server = params.mcpServers.find(entry => entry.name === 'otrion-team');
 		if (server) {
 			const request = start(server);
-			await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } });
+			const result = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } });
+			instructions = result.instructions;
 			const names = (await request('tools/list', {})).tools.map(tool => tool.name);
 			if (names.includes('delegate')) { tools = request; }
 			else if (names.sort().join() !== 'message,status') { throw new Error('Unexpected teammate tools'); }
@@ -61,12 +62,17 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 	} else if (method === 'session/prompt') {
 		const text = params.prompt.map(part => part.text ?? '').join('');
 		if (!tools) {
-			say('Did "' + text.split('\\n')[0] + '" in ' + mode + ' mode.');
-		} else if (++prompts === 1) {
+			const name = instructions.match(/(?:worker|reviewer)-[0-9]+/)?.[0];
+			const profile = name === 'worker-1' ? 'API specialist' : 'Check accessibility';
+			say(instructions.includes(profile) ? name + ' did "' + text.split('\\n')[0] + '" in ' + mode + ' mode.' : 'Missing profile');
+		} else if (text.startsWith('Who are you?')) {
+			say(text.includes('role="conductor"') ? 'Inline brief' : 'No inline brief');
+		} else if (text.startsWith('Ship part A')) {
 			const call = input => tools('tools/call', { name: 'delegate', arguments: input });
-			const first = await call({ role: 'worker', title: 'Build A', task: 'Build part A.' });
+			const first = await call({ role: 'worker', title: 'Build A', task: 'Build part A.', files: ['part-a.ts'] });
 			const second = await call({ role: 'reviewer', title: 'Review A', task: 'Review part A.' });
-			say(/role="conductor"/.test(text) && !first.isError && !second.isError ? 'Delegated.' : 'Could not delegate: ' + first.content[0].text);
+			const briefed = instructions.includes('Feature team') && instructions.includes('API specialist') && text === 'Ship part A';
+			say(!briefed ? 'Unexpected brief' : first.isError || second.isError ? 'Could not delegate' : 'Delegated.');
 		} else {
 			say('Heard from ' + text.match(/^### .*$/gm).join(' and '));
 		}
@@ -79,7 +85,7 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 	const storage = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-team-session-test-'));
 	globalThis.__otrionTestVscode = {
 		env: {},
-		workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: 'file', fsPath: storage }, name: 'work' }], getConfiguration: () => ({ get: (key, fallback) => key.endsWith('Allowed') || (key === 'enabledAgents' ? ['grok'] : fallback) }) },
+		workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: 'file', fsPath: storage }, name: 'work' }], getConfiguration: () => ({ get: (key, fallback) => key.endsWith('Allowed') || (key === 'enabledAgents' ? ['grok', 'antigravity'] : fallback) }) },
 		window: {}, commands: {}, Uri: { file: fsPath => ({ scheme: 'file', fsPath }) },
 	};
 	const hooks = registerHooks({
@@ -120,12 +126,16 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 	function mount(record) {
 		records.set(record.id, record);
 		tabs.set(record.id, createSession(context, store, record, () => {}, () => {}, {
-			tools: async () => [await server.tools(record.id, record.team ? memberRoles(record.team) : [])],
+			tools: async () => [await server.tools(record.id, record.team ? memberRoles(record.team) : [], hub.instructions(record.id))],
 			turnEnded: end => hub.turnEnded(record.id, end),
 		}));
 	}
 	try {
-		const team = { name: 'Feature team', conductor: { agent: 'claude' }, worker: { agent: 'codex', mode: 'auto' }, reviewer: { agent: 'grok', mode: 'read' } };
+		const team = {
+			name: 'Feature team', conductor: { agent: 'claude' },
+			worker: { agent: 'codex', mode: 'auto', description: 'API specialist' },
+			reviewer: { agent: 'grok', mode: 'read', description: 'Check accessibility' },
+		};
 		mount({ id: 'conductor', agent: 'claude', pendingFirstPrompt: true, messages: [], team });
 		void tabs.get('conductor').send([{ type: 'text', text: 'Ship part A' }]);
 		await until(() => membersOf('conductor').length === 2 && membersOf('conductor').every(row => row.member.reported)
@@ -135,23 +145,38 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 		const reports = conversation.slice(2).filter(([role]) => role === 'Claude Code').map(([, text]) => text).join('\n');
 		assert.match(reports, /### worker-1 · Build A — finished/);
 		assert.match(reports, /### reviewer-1 · Review A — finished/);
+		assert.match(records.get('worker-1').messages[0].text, /part-a\.ts/);
+		assert.doesNotMatch(records.get('worker-1').messages[0].text, /API specialist|You are worker-1/);
+		assert.doesNotMatch(records.get('reviewer-1').messages[0].text, /Check accessibility|You are reviewer-1/);
 		assert.equal(records.get('conductor').tokens, conversation.length / 2 * 20);
 		assert.equal(records.get('worker-1').contextTokens, 120);
 		assert.deepStrictEqual({
 			conductor: conversation.slice(0, 3), worker: rows('worker-1'), reviewer: rows('reviewer-1'),
-			states: membersOf('conductor').map(record => [record.member.name, record.member.state, record.member.reported]),
+			turns: team.batch,
+			states: membersOf('conductor').map(record => [record.member.name, record.member.batch, record.member.state, record.member.reported]),
 			// What a role is set up with stays out of how the user's own chats start.
 			preferences: [...remembered.keys()].filter(key => key.startsWith('sessionOptions.')),
 			offered: remembered.get('agentOptions.v1.codex'),
 		}, {
 			conductor: [['You', 'Ship part A'], ['Claude Code', 'Delegated.'], ['You', 'Team report']],
-			worker: [['You', 'Build part A.'], ['Codex', 'Did "Build part A." in auto mode.']],
-			reviewer: [['You', 'Review part A.'], ['Grok Build', 'Did "Review part A." in read mode.']],
-			states: [['worker-1', 'done', true], ['reviewer-1', 'done', true]],
+			worker: [['You', 'Build part A.'], ['Codex', 'worker-1 did "Build part A." in auto mode.']],
+			reviewer: [['You', 'Review part A.'], ['Grok Build', 'reviewer-1 did "Review part A." in read mode.']],
+			turns: 2,
+			states: [['worker-1', 1, 'done', true], ['reviewer-1', 1, 'done', true]],
 			preferences: [],
 			offered: { model: undefined, mode: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }, { value: 'read', name: 'Read Only' }] },
 		});
+
+		// A client without verified instruction support receives a folded brief only on its first prompt.
+		const fallback = { name: 'Fallback team', conductor: { agent: 'antigravity' }, worker: team.worker };
+		mount({ id: 'fallback', agent: 'antigravity', pendingFirstPrompt: true, messages: [], team: fallback });
+		for (let i = 0; i < 2; i++) { await tabs.get('fallback').send([{ type: 'text', text: 'Who are you?' }]); }
+		assert.deepEqual(rows('fallback'), [
+			['You', 'Who are you?'], ['Antigravity', 'Inline brief'],
+			['You', 'Who are you?'], ['Antigravity', 'No inline brief'],
+		]);
 	} finally {
+		hub.dispose();
 		for (const tab of tabs.values()) { tab.dispose(); }
 		server.dispose();
 		hooks.deregister();
