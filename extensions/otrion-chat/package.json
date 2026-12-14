@@ -146,6 +146,24 @@
 					"scope": "machine",
 					"markdownDescription": "Override the Antigravity or Grok Build executable, keyed by `antigravity` or `grok`."
 				},
+				"otrion.chat.backgroundSessions": {
+					"type": "boolean",
+					"default": true,
+					"scope": "machine",
+					"description": "Keep agents running while a window reloads, changes workspace or closes, and continue their sessions when the workspace opens again. Agents always stop when Otrion updates."
+				},
+				"otrion.chat.notifications": {
+					"type": "string",
+					"enum": ["unfocused", "always", "off"],
+					"enumDescriptions": [
+						"Notify while Otrion is in the background.",
+						"Notify even while Otrion is in front.",
+						"Never notify."
+					],
+					"default": "unfocused",
+					"scope": "application",
+					"description": "Show a system notification when an agent needs an approval or an answer, finishes its response, or stops with an error."
+				},
 				"otrion.chat.codexAcpPath": {
 					"type": "string",
 					"default": "codex-acp",

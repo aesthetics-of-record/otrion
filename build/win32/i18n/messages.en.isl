@@ -50,3 +50,7 @@ CopilotCliVerifyingPhase=Verifying...
 CopilotCliInstallingPhase=Installing...
 CopilotCliInstallFailed=%1 was installed, but GitHub Copilot CLI couldn't be installed. The copilot command will offer to install it the first time you run it.
 CopilotCliFinishedHint=Open a new terminal to use the copilot command.
+AgentServiceRunning=%1 is still running agent sessions
+AgentServiceRunningDetail=%1 keeps agent sessions running in a background service after its windows are closed. The service has to stop before you can continue.%n%nResponses in progress are lost. Your conversations are saved, and you can continue them afterwards.
+AgentServiceStop=&Stop Sessions and Continue
+AgentServiceStillRunning=%1 is still running agent sessions in the background. They have to stop before you can continue.

@@ -1509,6 +1509,79 @@ begin
 end;
 
 
+// {#NameShort} keeps agent sessions running in a background service after its windows are closed.
+// The service runs {#ExeBasename}.exe without holding the application mutex, so the application
+// cannot be replaced or removed while the service is alive.
+//
+// Returns the PowerShell pipeline that selects the service processes of this installation.
+function AgentServiceProcesses(): String;
+var
+  Exe: String;
+begin
+  Exe := ExpandConstant('{app}\{#ExeBasename}.exe');
+  StringChangeEx(Exe, '''', '''''', True);
+  Result :=
+    'Get-CimInstance Win32_Process -Filter \"Name = ''{#ExeBasename}.exe''\" | ' +
+    'Where-Object { $_.ExecutablePath -eq ''' + Exe + ''' -and $_.CommandLine -like ''*agentDaemon.js*'' }';
+end;
+
+function AgentServiceRunning(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  // Exit code 3 tells a running service apart from a PowerShell that could not start or query.
+  Result := ShellExec('', 'powershell.exe',
+    '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' +
+    'if (' + AgentServiceProcesses() + ') { exit 3 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 3);
+end;
+
+// Stops the service together with the agents it runs. Does nothing when the service is not running.
+procedure StopAgentService();
+var
+  ResultCode: Integer;
+begin
+  Log('Stopping the background agent service');
+  if not ShellExec('', 'powershell.exe',
+    '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' +
+    AgentServiceProcesses() + ' | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F | Out-Null }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('Stopping the background agent service failed with error code ' + IntToStr(ResultCode));
+end;
+
+// Tells the user that the service has to stop and stops it when they agree.
+// Returns whether the service is gone.
+function CloseAgentService(): Boolean;
+var
+  ButtonLabels: TArrayOfString;
+  WaitCounter: Integer;
+begin
+  Result := True;
+  if not AgentServiceRunning() then
+    exit;
+
+  Result := False;
+  SetArrayLength(ButtonLabels, 1);
+  ButtonLabels[0] := CustomMessage('AgentServiceStop');
+  if SuppressibleTaskDialogMsgBox(
+    FmtMessage(CustomMessage('AgentServiceRunning'), ['{#NameShort}']),
+    FmtMessage(CustomMessage('AgentServiceRunningDetail'), ['{#NameShort}']),
+    mbInformation, MB_OKCANCEL, ButtonLabels, 0, IDOK) <> IDOK then
+  begin
+    Log('The background agent service was left running');
+    exit;
+  end;
+
+  StopAgentService();
+  WaitCounter := 6;
+  while (WaitCounter > 0) and not Result do
+  begin
+    Sleep(500);
+    Result := not AgentServiceRunning();
+    WaitCounter := WaitCounter - 1;
+  end;
+end;
+
 // called before the wizard checks for running application
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
@@ -1517,6 +1590,8 @@ begin
 
   if IsNotBackgroundUpdate() and not StopTunnelOtherProcesses() then
      Result := '{#NameShort} is still running a tunnel process. Please stop the tunnel before installing.'
+  else if IsNotBackgroundUpdate() and not CloseAgentService() then
+     Result := FmtMessage(CustomMessage('AgentServiceStillRunning'), ['{#NameShort}'])
   else
   	Result := '';
 end;
@@ -1860,6 +1935,9 @@ begin
 
       if not SessionEndFileExists() and not CancelFileExists() then begin
         StopTunnelServiceIfNeeded();
+        // {#NameShort} asks before it quits for an update and stops the agent sessions itself.
+        // This covers a service that outlived an application which did not get to do that.
+        StopAgentService();
         Log('Invoking inno_updater for background update');
         Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"{app}\{#ExeBasename}.exe" ' + BoolToStr(LockFileExists()) + ' "{cm:UpdatingVisualStudioCode}"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
         DeleteFile(ExpandConstant('{app}\updating_version'));
@@ -1943,6 +2021,11 @@ begin
     Result := OrigPath + VSCode
   else
     Result := OrigPath + ';' + VSCode
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := CloseAgentService();
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

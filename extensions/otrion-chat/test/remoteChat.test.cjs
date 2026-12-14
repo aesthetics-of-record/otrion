@@ -677,6 +677,16 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				await session.retrySetup();
 				assert.equal(states.at(-1).connectionIssue, undefined);
 				assert.equal(states.at(-1).connected, true);
+				const place = () => ({ cwd: states.at(-1).cwd, canMove: states.at(-1).canMove, connected: states.at(-1).connected, record: record.cwd });
+				if (agent === 'codex') {
+					// Until its first prompt, a session can move to another folder of the workspace, and only there.
+					mock.workspace.workspaceFolders.push({ uri: mock.Uri.file(root), name: 'root' });
+					await session.setFolder(root);
+					assert.deepEqual(place(), { cwd: root, canMove: true, connected: true, record: root });
+					await session.setFolder(path.dirname(root));
+					await session.setFolder(workspace);
+					assert.deepEqual(place(), { cwd: workspace, canMove: true, connected: true, record: workspace });
+				}
 				// VS Code may encode the Windows drive colon. The ACP agent expects a standard file URL.
 				const resource = pathToFileURL(attached).href.replace(/^file:\/\/\/([a-z]):/i, 'file:///$1%3A');
 				await session.send([{ type: 'resource_link', uri: resource }, { type: 'image', mimeType: 'image/png', data: 'aW1n' }]);
@@ -729,16 +739,12 @@ test('Remote SSH agents use the host runtime, credentials and file paths', async
 				// After the first full copy, the webview only receives changed rows.
 				assert.deepEqual({ rows: replayTranscript(states), diffs: states.some(state => state.transcript?.full === false) }, { rows: record.messages, diffs: true });
 				if (agent === 'codex') {
-					const { folderKey, canAddFolder } = states.at(-1);
-					assert.equal(canAddFolder, true);
-					assert.ok(folderKey);
-					assert.equal((await manage({ action: 'folder', key: folderKey, value: 'ignored' })).done, true);
-					assert.deepEqual(states.at(-1).workingFolders, [root]);
-					assert.equal(states.at(-1).cwd, workspace);
-					assert.match((await manage({ action: 'removeFolder', key: folderKey, value: root })).error, /folders changed/);
-					assert.equal((await manage({ action: 'removeFolder', key: states.at(-1).folderKey, value: root })).done, true);
-					assert.deepEqual(states.at(-1).workingFolders, []);
-					assert.equal(record.cwd, workspace);
+					// The conversation now belongs to its folder.
+					await session.setFolder(root);
+					session.snapshot();
+					assert.deepEqual({ ...place(), folders: states.at(-1).folders.map(folder => folder.path) },
+						{ cwd: workspace, canMove: false, connected: true, record: workspace, folders: [workspace, root] });
+					mock.workspace.workspaceFolders.pop();
 				}
 			} finally {
 				session.dispose();

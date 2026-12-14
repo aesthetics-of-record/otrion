@@ -377,75 +377,58 @@ function createSessionTools() {
 	};
 }
 
-/** Folder actions use the active connection's one-use key. Only the host can supply a new path. */
+/** Lists the folders of the VS Code workspace and marks the one this session works in. */
 function createWorkspaceControls() {
 	const add = element<HTMLButtonElement>('workspace-add');
 	const list = element('workspace-folders');
 	const status = element('workspace-status');
-	let pending = '';
-	let session = '';
+	const chip = element<HTMLButtonElement>('folder');
 	let rendered = '';
-	function update() {
-		const disabled = !!pending || !metadata.folderKey || !allowed || !trusted || busy || metadata.configuring || !element('agent-request').hidden;
-		add.hidden = !metadata.canAddFolder;
-		add.disabled = disabled;
-		for (const button of list.querySelectorAll('button')) { button.disabled = disabled; }
-	}
-	function change(path?: string) {
-		if (pending || !metadata.folderKey) { return; }
-		pending = crypto.randomUUID();
-		status.textContent = 'Updating working folders…';
-		status.hidden = false;
-		update();
-		post({ type: 'sessionActions', request: pending, item: { key: metadata.folderKey, action: path ? 'removeFolder' : 'folder', value: path } });
-	}
-	add.addEventListener('click', () => change());
-	function entry(path: string, primary: boolean, label: string) {
-		const row = chatLabel('div', '', 'workspace-folder');
-		const name = chatLabel('span', label);
-		name.title = path || label;
-		row.append(chatGlyph('folder'), name);
-		if (primary) {
-			if (path) { row.append(chatLabel('small', 'Primary')); }
-		} else {
-			const remove = document.createElement('button');
-			remove.type = 'button';
-			remove.title = 'Remove ' + path + ' from this session and reconnect';
-			remove.setAttribute('aria-label', remove.title);
-			remove.append(chatGlyph('close'));
-			remove.addEventListener('click', () => change(path));
-			row.append(remove);
-		}
+	add.addEventListener('click', () => post({ type: 'addWorkspaceFolder' }));
+	chip.addEventListener('click', () => {
+		const opening = contextPanel.hidden;
+		showPanel(opening ? 'context' : undefined);
+		if (opening) { (list.querySelector<HTMLButtonElement>('button:enabled:not([aria-pressed=true])') ?? list.querySelector('button'))?.focus(); }
+	});
+	function entry(path: string, label: string, current: boolean) {
+		const row = document.createElement('button');
+		row.type = 'button';
+		row.className = 'workspace-folder';
+		row.title = path || label;
+		row.setAttribute('aria-pressed', String(current));
+		row.append(chatGlyph('folder'), chatLabel('span', label));
+		row.addEventListener('click', () => {
+			if (!current) { post({ type: 'sessionFolder', path }); }
+			showPanel();
+			(chip.hidden ? contextButton : chip).focus();
+		});
 		return row;
 	}
 	return {
-		get changing() { return !!pending; },
 		render(data: SessionMetadata) {
-			if (session !== tabId) {
-				session = tabId;
-				pending = '';
-				status.hidden = true;
-			}
-			const folders = data.workingFolders ?? [];
-			const signature = JSON.stringify([data.workspace, data.cwd, folders]);
+			const workspace = data.folders ?? [];
+			// A session resumed from history may work outside the workspace.
+			const folders = !data.cwd || workspace.some(folder => folder.path === data.cwd) ? workspace
+				: [{ path: data.cwd, name: data.workspace ?? data.cwd }, ...workspace];
+			const signature = JSON.stringify([data.cwd, folders]);
 			if (rendered !== signature) {
 				rendered = signature;
-				const names = folders.map(path => displayPath(path).name);
-				list.replaceChildren(entry(data.cwd ?? '', true, data.workspace || 'Empty workspace'), ...folders.map((path, index) => {
-					const name = names[index];
-					const duplicate = name === data.workspace || names.indexOf(name) !== names.lastIndexOf(name);
-					return entry(path, false, duplicate ? path : name);
-				}));
+				const names = folders.map(folder => folder.name || displayPath(folder.path).name);
+				const label = (index: number) => names.indexOf(names[index]) !== names.lastIndexOf(names[index]) ? folders[index].path : names[index];
+				list.replaceChildren(...(folders.length ? folders.map((folder, index) => entry(folder.path, label(index), folder.path === data.cwd))
+					: [entry('', 'Empty workspace', true)]));
+				const current = folders.findIndex(folder => folder.path === data.cwd);
+				chip.hidden = folders.length < 2 || current < 0;
+				if (current >= 0) {
+					element('folder-name').textContent = label(current);
+					chip.title = 'Session folder: ' + folders[current].path;
+				}
 			}
-			update();
-		},
-		result(data: { request: string; error?: string }) {
-			if (!pending || data.request !== pending) { return false; }
-			pending = '';
-			status.hidden = !data.error;
-			status.textContent = data.error ?? '';
-			update();
-			return true;
+			const locked = !data.canMove || !allowed || !trusted || busy;
+			for (const row of list.querySelectorAll<HTMLButtonElement>('button[aria-pressed=false]')) { row.disabled = locked; }
+			add.disabled = !trusted;
+			status.hidden = data.canMove !== false || folders.length < 2;
+			status.textContent = status.hidden ? '' : 'Start a new session to work in another folder.';
 		}
 	};
 }

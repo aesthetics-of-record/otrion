@@ -4,9 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as vscode from 'vscode';
-import { AcpClient, AuthenticationRequired, type PromptPart, type SessionUpdate } from './acp';
+import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, type SessionResources, type SessionUpdate } from './acp';
+import type { AgentLauncher, AgentTransport } from './agentTransport';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
+import { conductorBrief, plainPrompt, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
+import { rememberAgentOptions } from './agentOptions';
 import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
 import { installedTools } from './agentPlugins';
@@ -91,10 +94,55 @@ export interface SessionRecord {
 	ordinal?: number;
 	cwd?: string;
 	title?: string;
+	/** Set on a conductor's session: the team it leads. */
+	team?: TeamSetup;
+	/** Set on the session of a team member: its place in the team. */
+	member?: TeamMember;
+	/** The model and mode a team role was set up with. A new session starts with them. */
+	setup?: { model?: string; mode?: string };
+}
+
+/** Local folders of the VS Code workspace, in workspace order. A session works in one of them. */
+function workspaceFolders() {
+	return (vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === 'file').map(folder => ({ path: folder.uri.fsPath, name: folder.name }));
+}
+
+/** Where a new session starts: the folder of the file being edited, or else the first folder. */
+function defaultFolder() {
+	const editor = vscode.window.activeTextEditor;
+	const edited = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
+	return edited?.uri.scheme === 'file' ? edited : vscode.workspace.workspaceFolders?.[0];
+}
+
+/** What a session tells the user while they look elsewhere. `clear` withdraws a request that no longer waits. */
+export type SessionNotice = 'approval' | 'question' | 'finished' | 'failed' | 'clear';
+
+/** What the window around a session provides to it. */
+export interface SessionHost {
+	/** How to start an agent that outlives this window. Without it, agents run in the window. */
+	launcher?(): Promise<AgentLauncher | undefined>;
+	/** How other windows name this session. */
+	label?(): string;
+	notify?(notice: SessionNotice, detail?: string): void;
+	/** MCP servers the window itself provides to this session, such as the team tools of a conductor. */
+	tools?(): Promise<NonNullable<SessionResources['mcpServers']>>;
+	/** A turn is over and no queued message follows it. */
+	turnEnded?(end: TurnEnd): void;
+}
+
+/** The part of a running session that only its window knew. */
+interface ParkedState {
+	messages: ChatMessage[];
+	status: string;
+	commands: { name: string; description?: string }[];
+	/** The turn that was running. */
+	turn?: { activity: string; start: number };
+	/** The queued message that was being added to the running turn, without a confirmation yet. */
+	steering?: string;
 }
 
 export async function workspaceDirectory(context: vscode.ExtensionContext) {
-	const folder = vscode.workspace.workspaceFolders?.[0];
+	const folder = defaultFolder();
 	if (folder) {
 		if (folder.uri.scheme !== 'file') { throw new Error(vscode.l10n.t('Open a local, SSH, or dev container folder to use agent chat.')); }
 		return folder.uri.fsPath;
@@ -105,7 +153,7 @@ export async function workspaceDirectory(context: vscode.ExtensionContext) {
 }
 
 export function createSession(context: vscode.ExtensionContext, store: AgentStore, record: SessionRecord,
-	emit: (message: { type: string; [key: string]: unknown }) => void, changed: () => void) {
+	emit: (message: { type: string; [key: string]: unknown }) => void, changed: () => void, host: SessionHost = {}) {
 	const selected = record.agent;
 	record.pendingFirstPrompt ??= !!record.ordinal && !record.messages.length && !record.title;
 	let client: AcpClient | undefined;
@@ -113,11 +161,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	let authRevision = 0;
 	let connectedRevision = -1;
 	let sessionReady = false;
-	let folderKey = randomUUID();
 	let turn: Turn | undefined;
 	const messages = record.messages;
 	const queue = record.queue ??= [];
 	let steering: Promise<void> | undefined;
+	let steeringId: string | undefined;
 	// Older Otrion versions persisted these transient notices as transcript rows.
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const row = messages[index];
@@ -146,6 +194,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	function rememberOptions() {
 		if (!options.length) { return; }
 		saveSessionOptions();
+		// What a team role is set up with says nothing about how the user starts their own chats.
+		if (record.team || record.member) { return; }
 		return context.globalState.update(preferenceKey, record.options);
 	}
 
@@ -155,14 +205,23 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	function metadata() {
 		return { decision: client?.requests.current, options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
-			folderKey: sessionReady && client && !client.closed ? folderKey : undefined,
-			canAddFolder: !!client?.features.directories, workingFolders: record.resources?.additionalDirectories ?? [],
-			workspace: record.cwd ? basename(record.cwd) : vscode.workspace.workspaceFolders?.[0]?.name, cwd: sessionDirectory() };
+			folders: workspaceFolders(), canMove: movable(),
+			workspace: record.cwd ? basename(record.cwd) : defaultFolder()?.name, cwd: sessionDirectory() };
 	}
 
 	function sessionDirectory() {
-		const folder = vscode.workspace.workspaceFolders?.[0];
+		const folder = defaultFolder();
 		return record.cwd ?? (folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined);
+	}
+
+	/** Agents keep a conversation under one working directory, so a session can only change folder before its first prompt. */
+	function movable() {
+		return !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
+	}
+
+	function setFolder(path: unknown) {
+		if (typeof path !== 'string' || !movable() || path === sessionDirectory() || !workspaceFolders().some(folder => folder.path === path)) { return Promise.resolve(); }
+		return configure(undefined, path);
 	}
 
 	function publishMetadata() {
@@ -205,6 +264,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	function snapshot() {
 		const transcript = transcriptUpdate();
 		changed();
+		client?.report(turn ? client.requests.current ? 'waiting' : 'working' : 'idle', host.label?.() ?? '');
 		void emit({ type: 'state', tabId: record.id, transcript, rowCount: messages.length, queue: queue.map(({ id, label }) => ({ id, label })),
 			deliveryError: queue.some(item => item.uncertain) ? 'Delivery was not confirmed. Check the conversation before sending again.' : undefined,
 			canSteer: !!(turn?.prompting && !turn.cancelled && client?.supportsSteering && !steering), steering: !!steering,
@@ -214,7 +274,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	function disconnect() {
 		sessionReady = false;
-		folderKey = randomUUID();
 		menu = undefined;
 		native = undefined;
 		client?.dispose();
@@ -255,6 +314,50 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		}
 	}
 
+	/** Wires what an agent reports to this session. While `loading.rows` is set, the agent is replaying an earlier conversation. */
+	function listeners(id: AgentId, loading: { rows?: ChatMessage[] }, current: () => boolean) {
+		const name = agents[id].name;
+		let noticed: string | undefined;
+		return {
+			update(update: SessionUpdate) {
+				if (!current()) { return; }
+				if (update.sessionUpdate === 'notice') {
+					const model = recordedModelFromNotice(update.title, update.description);
+					if (model) {
+						record.recordedModel = model;
+						if (!loading.rows) { publishMetadata(); }
+						return;
+					}
+				}
+				if (loading.rows && applyTranscriptUpdate(loading.rows, name, update) !== undefined) { return; }
+				onUpdate(name, update);
+			},
+			close() {
+				if (!disposed && current()) { publishMetadata(); }
+			},
+			request(receipt?: string) {
+				if (disposed || !current()) { return; }
+				if (receipt) {
+					// Keep only the outcome in history, never the request payload or form values.
+					(loading.rows ?? messages).push({ kind: 'decision', role: name, text: receipt });
+				}
+				snapshot();
+				const waiting = client?.requests.current;
+				if (waiting?.key !== noticed) {
+					noticed = waiting?.key;
+					host.notify?.(waiting ? waiting.options ? 'approval' : 'question' : 'clear', waiting?.title);
+				}
+			},
+		};
+	}
+
+	type Launch = NonNullable<Awaited<ReturnType<AgentStore['launch']>>>;
+	/** The CLI behind this session's agent, when the agent runs with the CLI's own profile. */
+	function nativeCommand(launch: Launch, command: { command: string; args: string[]; env: NodeJS.ProcessEnv }): NativeCommand | undefined {
+		// The Antigravity clean command cannot select an ACP-only API key profile.
+		return command.args.length > launch.args.length ? undefined : { command: command.command, args: launch.baseArgs, env: command.env, terminalEnv: launch.env };
+	}
+
 	async function connect(id: AgentId, pendingMessage?: ChatMessage) {
 		if (client && !client.closed && authRevision === connectedRevision) { return client; }
 		const revision = authRevision;
@@ -263,6 +366,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const cwd = record.cwd ?? workspace;
 		const launch = await store.launch(id);
 		const command = launch && await store.sessionCommand(id, launch);
+		const launcher = command && await host.launcher?.();
+		const tools = command ? await host.tools?.() ?? [] : [];
 		if (disposed || turn?.cancelled || !allowed(id) || !vscode.workspace.isTrusted) {
 			throw new Error('Agent session cancelled.');
 		}
@@ -271,47 +376,27 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		}
 		// Codex may only persist a thread after its first prompt. Older local tabs have an ordinal.
 		const previousId = record.pendingFirstPrompt ? undefined : record.remoteId;
-		let replay: ChatMessage[] | undefined = previousId ? [] : undefined;
-		const session: AcpClient = new AcpClient(id, command.command, command.args, cwd, command.env, update => {
-			if (client !== session) { return; }
-			if (update.sessionUpdate === 'notice') {
-				const model = recordedModelFromNotice(update.title, update.description);
-				if (model) {
-					record.recordedModel = model;
-					if (!replay) { publishMetadata(); }
-					return;
-				}
-			}
-			if (replay && applyTranscriptUpdate(replay, agents[id].name, update) !== undefined) { return; }
-			onUpdate(agents[id].name, update);
-		}, () => { if (!disposed && client === session) { publishMetadata(); } },
-		receipt => {
-			if (disposed || client !== session) { return; }
-			if (receipt) {
-				// Keep only the outcome in history, never the request payload or form values.
-				(replay ?? messages).push({ kind: 'decision', role: agents[id].name, text: receipt });
-			}
-			snapshot();
-		});
-		if (launch) {
-			const extra = command.args.slice(launch.args.length);
-			// The Antigravity clean command cannot select an ACP-only API key profile.
-			if (!extra.length) { native = { command: command.command, args: launch.baseArgs, env: command.env, terminalEnv: launch.env }; }
-		}
+		const loading: { rows?: ChatMessage[] } = { rows: previousId ? [] : undefined };
+		const on = listeners(id, loading, () => client === session);
+		const session: AcpClient = new AcpClient(id, command.command, command.args, cwd, command.env, on.update, on.close, on.request, launcher);
+		native = nativeCommand(launch, command);
 		client = session;
 		connectedRevision = revision;
 		try {
 			const isNew = !previousId;
-			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId, resolveResources(record.resources));
+			const resources = resolveResources(record.resources);
+			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId, { ...resources, mcpServers: [...resources.mcpServers ?? [], ...tools] });
 			record.pendingFirstPrompt = isNew;
 			record.cwd = cwd;
 			const preferences = record.options ?? (isNew ? context.globalState.get<Record<string, string | boolean>>(preferenceKey, {}) : {});
 			const loadedOptions = options.slice();
+			void rememberAgentOptions(context, id, loadedOptions);
 			for (const kind of ['mode', 'model', 'reasoning', 'fast'] as const) {
 				// Switching models can change the available reasoning and fast-mode choices.
 				const option = options.find(item => item.kind === kind);
 				if (!option) { continue; }
-				const candidates = previousId && kind === 'model' ? [record.pendingModel, record.recordedModel, preferences[option.id]] : [preferences[option.id]];
+				const role = isNew && (kind === 'mode' || kind === 'model') ? record.setup?.[kind] : undefined;
+				const candidates = previousId && kind === 'model' ? [record.pendingModel, record.recordedModel, preferences[option.id]] : [role, preferences[option.id]];
 				candidates.push(loadedOptions.find(item => item.id === option.id)?.current);
 				const saved = candidates.find(value => supports(option, value));
 				if (saved !== undefined && saved !== option.current) {
@@ -319,12 +404,12 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 					catch (error) { if (session.closed) { throw error; } }
 				}
 			}
-			if (replay?.length) {
+			if (loading.rows?.length) {
 				messages.length = 0;
-				for (const message of replay) { messages.push(message); }
+				for (const message of loading.rows) { messages.push(message); }
 				if (pendingMessage) { messages.push(pendingMessage); }
 			}
-			replay = undefined;
+			loading.rows = undefined;
 			sessionReady = true;
 			changed();
 			return session;
@@ -371,11 +456,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				}
 				return;
 			}
-			// The composer exposes only folder actions. Other operations still require the explicit menu.
-			if (item.action === 'folder' || item.action === 'removeFolder') {
-				if (item.key !== folderKey) { throw new Error('The working folders changed. Reopen the menu.'); }
-				folderKey = randomUUID();
-			} else if (!previousMenu || previousMenu.key !== item.key || previousMenu.state !== state) {
+			if (!previousMenu || previousMenu.key !== item.key || previousMenu.state !== state) {
 				throw new Error('This session changed. Reopen the menu to refresh the available actions.');
 			}
 			if (item.action === 'toggleServer') {
@@ -417,7 +498,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		}
 	}
 
-	function configure(change?: { id: string; value: unknown; request?: number }) {
+	function configure(change?: { id: string; value: unknown; request?: number }, folder?: string) {
 		if (turn || !allowed(selected) || !vscode.workspace.isTrusted) {
 			acknowledge(change);
 			snapshot();
@@ -425,7 +506,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		}
 		pendingConfigurations++;
 		configuring = true;
-		const run = configuration.then(() => applyConfiguration(change)).finally(() => {
+		const run = configuration.then(() => applyConfiguration(change, folder)).finally(() => {
 			acknowledge(change);
 			if (--pendingConfigurations === 0) { configuring = false; }
 			snapshot();
@@ -438,8 +519,14 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (Number.isSafeInteger(change?.request)) { optionRequest = Math.max(optionRequest, change!.request!); }
 	}
 
-	async function applyConfiguration(change?: { id: string; value: unknown }) {
+	async function applyConfiguration(change?: { id: string; value: unknown }, folder?: string) {
 		if (turn || disposed || !allowed(selected) || !vscode.workspace.isTrusted) { return; }
+		if (folder && movable()) {
+			// Nothing was sent yet, so the session starts over in the chosen folder.
+			record.cwd = folder;
+			delete record.remoteId;
+			disconnect();
+		}
 		connectionIssue = undefined;
 		if (!client || client.closed) {
 			status = record.remoteId ? 'Loading conversation…' : 'Loading session options…';
@@ -569,14 +656,23 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const { parts, pendingMessage } = prompt;
 		if (turn) {
 			if (!queuedId) {
-				const label = pendingMessage.text.trim() || pendingMessage.artifacts?.map(image => image.label).join(', ') || 'Attachment';
+				const label = plainPrompt(pendingMessage.text).trim() || pendingMessage.artifacts?.map(image => image.label).join(', ') || 'Attachment';
 				queue.push({ id: randomUUID(), input, label: label.slice(0, 250) });
 				snapshot();
 			}
 			return;
 		}
 		const id = selected;
+		// A conductor learns how its team works along with the first prompt.
+		const brief = record.team && !record.team.briefed ? conductorBrief(record.team) : undefined;
+		if (brief) {
+			parts.push({ type: 'text', text: brief });
+			pendingMessage.text += brief;
+			pendingMessage.parts?.push({ type: 'text', text: brief });
+		}
 		let advance = false;
+		let outcome: 'finished' | 'failed' | undefined;
+		let failure: string | undefined;
 		const active: Turn = { activity: client && !client.closed ? 'Working' : 'Connecting', cancelled: false, prompting: false, start: messages.length };
 		menu = undefined;
 		turn = active;
@@ -595,22 +691,19 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				return;
 			}
 			record.pendingFirstPrompt = false;
+			if (brief && record.team) { record.team.briefed = true; }
 			if (queuedId) { removeQueued(queuedId); }
 			record.updatedAt = new Date().toISOString();
 			active.prompting = true;
 			active.activity = 'Working';
 			void rememberOptions();
 			snapshot();
-			const result = await session.prompt(await withSelections(parts, session.supportsEmbeddedContext));
-			if (result?.stopReason === 'end_turn') {
-				advance = true;
-				delete record.recordedModel;
-				delete record.pendingModel;
-				saveSessionOptions();
-			}
-			status = result?.stopReason === 'end_turn' ? '' : 'Turn ended (' + (result?.stopReason ?? 'unknown reason') + ').';
+			advance = turnResult(await session.prompt(await withSelections(parts, session.supportsEmbeddedContext)));
+			outcome = 'finished';
 		} catch (error) {
 			disconnect();
+			outcome = 'failed';
+			failure = error.message;
 			if (!queuedId) { emit({ type: 'restoreDraft', tabId: record.id, parts: input }); }
 			if (!active.prompting && messages.at(-1) === pendingMessage) { messages.pop(); }
 			if (!active.cancelled && (!active.prompting || error instanceof AuthenticationRequired)) {
@@ -621,27 +714,122 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				status = '';
 			}
 		} finally {
-			clearTimeout(active.timer);
-			if (active.cancelled || !client || client.closed) {
-				for (let index = active.start; index < messages.length; index++) {
-					const row = messages[index];
-					if ((row.kind === 'tool' || row.kind === 'subagent') && (row.status === 'pending' || row.status === 'in_progress')) {
-						row.status = active.cancelled ? 'cancelled' : 'ended';
-						dirtyRows.add(index);
-					}
+			await closeTurn(active, advance, outcome, failure);
+		}
+	}
+
+	/** Records how the agent ended a turn. Returns whether the next queued message may follow. */
+	function turnResult(result: { stopReason?: string } | undefined) {
+		const ended = result?.stopReason === 'end_turn';
+		if (ended) {
+			delete record.recordedModel;
+			delete record.pendingModel;
+			saveSessionOptions();
+		}
+		status = ended ? '' : 'Turn ended (' + (result?.stopReason ?? 'unknown reason') + ').';
+		return ended;
+	}
+
+	/** Ends a turn, then sends the next queued message or tells the user how the turn went. */
+	async function closeTurn(active: Turn, advance: boolean, outcome?: 'finished' | 'failed', failure?: string) {
+		clearTimeout(active.timer);
+		if (active.cancelled || !client || client.closed) {
+			for (let index = active.start; index < messages.length; index++) {
+				const row = messages[index];
+				if ((row.kind === 'tool' || row.kind === 'subagent') && (row.status === 'pending' || row.status === 'in_progress')) {
+					row.status = active.cancelled ? 'cancelled' : 'ended';
+					dirtyRows.add(index);
 				}
 			}
-			if (active.cancelled) {
-				status = 'Stopped.';
-			}
-			active.prompting = false;
-			await steering;
-			turn = undefined;
-			snapshot();
-			if (advance && !active.cancelled && queue.length && !queue[0].uncertain) {
-				await send(queue[0].input, queue[0].id);
-			}
 		}
+		if (active.cancelled) {
+			status = 'Stopped.';
+		}
+		active.prompting = false;
+		await steering;
+		turn = undefined;
+		snapshot();
+		if (advance && !active.cancelled && queue.length && !queue[0].uncertain) {
+			await send(queue[0].input, queue[0].id);
+		} else if (!disposed) {
+			if (outcome && !active.cancelled) { host.notify?.(outcome, failure); }
+			const reply = messages.slice(active.start).findLast(row => !row.kind && row.role !== 'You' && row.role !== 'Connection')?.text;
+			host.turnEnded?.({ cancelled: active.cancelled, finished: outcome === 'finished', reply, note: failure ?? status });
+		}
+	}
+
+	/** Follows a turn that was running when this session's last window went away. */
+	async function resumeTurn(active: Turn, prompt: Promise<{ stopReason?: string }>) {
+		let advance = false;
+		let failure: string | undefined;
+		try {
+			advance = turnResult(await prompt);
+		} catch (error) {
+			disconnect();
+			failure = error.message;
+			if (!active.cancelled) {
+				messages.push({ role: 'Connection', text: error.message });
+				status = '';
+			}
+		} finally {
+			await closeTurn(active, advance, failure === undefined ? 'finished' : 'failed', failure);
+		}
+	}
+
+	/**
+	 * Leaves the agent running in the background service, for the window that opens this session
+	 * next. Returns nothing for a session that cannot be handed over as it is. It then stops as usual.
+	 */
+	function park() {
+		const session = client;
+		if (disposed || !session || session.closed || !sessionReady || authRevision !== connectedRevision || pendingConfigurations
+			|| (turn && (!turn.prompting || turn.cancelled))) { return undefined; }
+		const state: ParkedState = { messages, status, commands, turn: turn && { activity: turn.activity, start: turn.start }, steering: steeringId };
+		const kept = session.park(record.id, state, host.label?.() ?? '');
+		if (!kept) { return undefined; }
+		// The next window owns the conversation from here. Nothing this one started may change it.
+		disposed = true;
+		clearTimeout(flushTimer);
+		clearTimeout(turn?.timer);
+		search?.cancel();
+		return kept;
+	}
+
+	/** Carries on with the agent that the background service kept running since this session's last window. */
+	function adopt(transport: AgentTransport, state: string) {
+		let saved: { agent: ParkedAgent; session: ParkedState };
+		try {
+			saved = JSON.parse(state);
+			if (saved.agent.sessionId !== record.remoteId || !Array.isArray(saved.session.messages)) { throw new Error('Not this conversation.'); }
+		} catch {
+			// The session starts over from what the agent saved.
+			transport.kill();
+			return;
+		}
+		const on = listeners(selected, {}, () => client === session);
+		const session: AcpClient = AcpClient.resume(selected, transport, saved.agent, on.update, on.close, on.request);
+		messages.length = 0;
+		for (const message of saved.session.messages) { messages.push(message); }
+		status = saved.session.status;
+		commands = saved.session.commands;
+		client = session;
+		connectedRevision = authRevision;
+		sessionReady = true;
+		session.republishOptions();
+		const steered = queue.find(item => item.id === saved.session.steering);
+		if (steered) { steered.uncertain = true; }
+		if (saved.session.turn && session.resumedPrompt) {
+			turn = { ...saved.session.turn, cancelled: false, prompting: true };
+			void resumeTurn(turn, session.resumedPrompt);
+		}
+		void store.launch(selected).then(async launch => {
+			const command = launch && await store.sessionCommand(selected, launch);
+			if (launch && command && client === session) { native = nativeCommand(launch, command); }
+		}).catch(() => undefined);
+		// The tools process of a conductor has to find this window.
+		void host.tools?.().catch(() => undefined);
+		// Announces a request that has been waiting since before this window opened.
+		on.request();
 	}
 
 	async function sendQueued(id: string) {
@@ -652,6 +840,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (!turn.prompting || turn.cancelled || !session?.supportsSteering) { return; }
 		const prompt = preparePrompt(item.input);
 		if (!prompt) { return; }
+		steeringId = id;
 		steering = withSelections(prompt.parts, session.supportsEmbeddedContext).then(parts => session.steer(parts)).then(outcome => {
 			if (outcome === 'injected') {
 				record.updatedAt = new Date().toISOString();
@@ -660,6 +849,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			}
 		}, () => { item.uncertain = true; }).finally(() => {
 			steering = undefined;
+			steeringId = undefined;
 			snapshot();
 		});
 		snapshot();
@@ -761,5 +951,5 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
 		get awaitingInput() { return !!client?.requests.current; },
-		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, attach, describeResources, findContext, suspend, dispose() { disposed = true; search?.cancel(); suspend(); } };
+		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, setFolder, attach, describeResources, findContext, suspend, park, adopt, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

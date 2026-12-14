@@ -18,12 +18,14 @@
 		host.postMessage({ action: 'navigate', page: id.slice('page-'.length) });
 	}
 	const openPlugins = createPluginBrowser(host, navigate);
+	const openOrchestrators = createOrchestratorPage(host, navigate);
 	for (const button of navigation) {
 		button.addEventListener('click', () => {
 			if (button.getAttribute('aria-current') === 'page') { return; }
 			const id = button.getAttribute('aria-controls')!;
 			navigate(id);
 			if (id === 'page-plugins') { openPlugins(); }
+			if (id === 'page-orchestrators') { openOrchestrators(); }
 		});
 	}
 
@@ -151,6 +153,18 @@
 	});
 	reset.addEventListener('click', () => host.postMessage({ action: 'resetGallery' }));
 	reload.addEventListener('click', () => host.postMessage({ action: 'reload' }));
+	const background = document.querySelector<HTMLInputElement>('#background-sessions')!;
+	const notifications = document.querySelector<HTMLSelectElement>('#notifications')!;
+	const notificationTest = document.querySelector<HTMLButtonElement>('#notification-test')!;
+	const notificationSystem = document.querySelector<HTMLButtonElement>('#notification-system')!;
+	const notificationStatus = document.getElementById('notification-status')!;
+	background.addEventListener('change', () => host.postMessage({ action: 'setPreference', name: 'backgroundSessions', value: background.checked }));
+	notifications.addEventListener('change', () => host.postMessage({ action: 'setPreference', name: 'notifications', value: notifications.value }));
+	notificationTest.addEventListener('click', () => {
+		notificationStatus.textContent = 'Sending…';
+		host.postMessage({ action: 'testNotification' });
+	});
+	notificationSystem.addEventListener('click', () => host.postMessage({ action: 'notificationSettings' }));
 	const comparison = document.getElementById('comparison') as HTMLDetailsElement;
 	const check = document.getElementById('check-features') as HTMLButtonElement;
 	const status = document.getElementById('feature-status')!;
@@ -226,12 +240,27 @@
 			}
 		}
 		if (data.focusMarketplace) { showPage('page-general'); }
+		if (data.focusOrchestrators) {
+			showPage('page-orchestrators');
+			openOrchestrators();
+		}
 		if (data.gallery) {
 			service.value = data.gallery.serviceUrl;
 			item.value = data.gallery.itemUrl;
 			gallery.inert = false;
 			gallery.removeAttribute('aria-busy');
 		}
+		if (data.preferences) {
+			const { backgroundSessions, notifications: mode, available, systemSettings, hint } = data.preferences;
+			background.checked = backgroundSessions;
+			background.disabled = false;
+			notifications.value = mode;
+			notifications.disabled = !available;
+			notificationTest.disabled = !available;
+			notificationSystem.hidden = !systemSettings;
+			document.getElementById('notification-hint')!.textContent = hint;
+		}
+		if (data.notificationStatus) { notificationStatus.textContent = data.notificationStatus; }
 		if (data.notice) {
 			document.getElementById('gallery-status')!.textContent = data.notice;
 			reload.hidden = !data.saved;

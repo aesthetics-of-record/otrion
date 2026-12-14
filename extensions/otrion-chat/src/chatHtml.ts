@@ -25,6 +25,11 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<template id="copy-action"><button type="button" class="transcript-action">${icon('M10.5 3.5h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z M4.5 7.5v11a2 2 0 0 0 2 2h9')}${icon('m4.5 12 4.3 4.3q.7.7 1.4 0l9.3-9.3')}</button></template>
 	<div id="chat-loading" role="status"><img src="${resource(media, 'orbit.svg')}" width="32" height="32" alt=""><span>Loading chat…</span></div>
 	<div id="chat-column">
+	<nav id="team-bar" aria-label="Team" hidden>
+		<span id="team-name"></span>
+		<div id="team-members" role="tablist" aria-label="Team sessions"></div>
+		<button type="button" id="team-stop" title="Stop Team" aria-label="Stop Team" hidden><span class="square"></span></button>
+	</nav>
 	<main id="thread" hidden>
 		<section id="welcome" aria-label="New conversation">
 			<img src="${resource(media, 'orbit.svg')}" alt="">
@@ -53,6 +58,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		<div id="session-choices" class="menu-choices"></div>
 		<p id="history-status" role="status"></p>
 		<button id="history-settings" class="agent-settings-link" type="button" hidden>Open agent settings</button>
+		<button id="team-settings" class="agent-settings-link" type="button" hidden>Set Up Orchestrators</button>
 		<p id="no-matches" hidden>No sessions found.</p>
 	</section>
 	<div id="agent-drop" hidden><span>Drop to add to agent</span></div>
@@ -94,6 +100,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				<button id="context" type="button" class="icon-button" aria-controls="context-panel" aria-expanded="false" aria-haspopup="true" aria-label="Add context and manage session" title="Add context and manage session">${icon('M12 5v14M5 12h14')}</button>
 				<button id="mode" type="button" aria-label="Agent mode" aria-controls="mode-panel" aria-expanded="false" title="Agent mode">Mode</button>
 				<button id="model" type="button" aria-controls="model-panel" aria-expanded="false" aria-label="Model settings"><span id="model-name">Model</span></button>
+				<button id="folder" type="button" aria-controls="context-panel" aria-haspopup="true" aria-label="Session folder" hidden>${icon('M3 7V5h6l2 2h10v12H3z')}<span id="folder-name"></span></button>
 				<span class="controls-spacer"></span>
 				<button type="button" id="jump-request" hidden>Review</button>
 				<button id="send" class="primary" type="submit" aria-label="Send message" title="Send message (Enter)" disabled>${arrow}</button>
@@ -113,7 +120,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 			</div>
 			<section id="workspace-section" aria-labelledby="workspace-title">
 				<div class="workspace-heading"><h2 id="workspace-title">Workspace</h2>
-					<button id="workspace-add" type="button" aria-label="Add working folder" title="Add working folder and reconnect this session" hidden>${icon('M12 5v14M5 12h14')}</button>
+					<button id="workspace-add" type="button" aria-label="Add Folder to Workspace" title="Add Folder to Workspace">${icon('M12 5v14M5 12h14')}</button>
 				</div>
 				<div id="workspace-folders"></div>
 				<p id="workspace-status" role="status" hidden></p>
@@ -133,6 +140,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<script src="${resource(scripts, 'composer.js')}"></script>
 	<script src="${resource(scripts, 'transcriptView.js')}"></script>
 	<script src="${resource(scripts, 'sessionMenu.js')}"></script>
+	<script src="${resource(scripts, 'team.js')}"></script>
 	<script src="${resource(scripts, 'decisions.js')}"></script>
 	<script src="${resource(scripts, 'chat.js')}"></script>
 </body></html>`;

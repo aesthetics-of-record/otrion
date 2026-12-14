@@ -1,0 +1,151 @@
+/* Copyright (c) Otrion contributors. Licensed under the MIT License. */
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const { registerHooks } = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+
+const extension = path.resolve(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'));
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(condition, message, timeout = 15000) {
+	for (const end = Date.now() + timeout; Date.now() < end; await wait(20)) {
+		if (await condition()) { return; }
+	}
+	assert.fail('Timed out waiting for ' + message);
+}
+
+// An agent that conducts when it is given team tools, and otherwise does what it is told in the mode it was put in.
+const agent = `
+const { spawn } = require('node:child_process');
+const readline = require('node:readline');
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+const say = text => send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+let tools;
+let mode = 'ask';
+let prompts = 0;
+function start(server) {
+	const child = spawn(server.command, server.args, { env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) }, stdio: ['pipe', 'pipe', 'inherit'] });
+	const waiting = new Map();
+	let next = 0;
+	readline.createInterface({ input: child.stdout }).on('line', line => {
+		const message = JSON.parse(line);
+		waiting.get(message.id)?.(message.result);
+	});
+	process.stdin.on('end', () => child.stdin.end());
+	return (method, params) => new Promise(resolve => {
+		const id = ++next;
+		waiting.set(id, resolve);
+		child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\\n');
+	});
+}
+readline.createInterface({ input: process.stdin }).on('line', async line => {
+	const message = JSON.parse(line);
+	const { id, method, params } = message;
+	if (method === 'initialize') { send({ id, result: { protocolVersion: 1, agentCapabilities: {} } }); }
+	else if (method === 'session/new') {
+		const server = params.mcpServers.find(entry => entry.name === 'otrion-team');
+		if (server) {
+			tools = start(server);
+			await tools('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agent', version: '1' } });
+		}
+		send({ id, result: { sessionId: 's1', modes: { currentModeId: mode, availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'read', name: 'Read Only' }] } } });
+	} else if (method === 'session/set_mode') {
+		mode = params.modeId;
+		send({ id, result: {} });
+	} else if (method === 'session/prompt') {
+		const text = params.prompt.map(part => part.text ?? '').join('');
+		if (!tools) {
+			say('Did "' + text.split('\\n')[0] + '" in ' + mode + ' mode.');
+		} else if (++prompts === 1) {
+			const call = input => tools('tools/call', { name: 'delegate', arguments: input });
+			const first = await call({ role: 'worker', title: 'Build A', task: 'Build part A.' });
+			const second = await call({ role: 'reviewer', title: 'Review A', task: 'Review part A.' });
+			say(/role="conductor"/.test(text) && !first.isError && !second.isError ? 'Delegated.' : 'Could not delegate: ' + first.content[0].text);
+		} else {
+			say('Heard from ' + text.match(/^### .*$/gm).join(' and '));
+		}
+		send({ id, result: { stopReason: 'end_turn' } });
+	}
+});`;
+
+test('A conductor hands tasks to members that run with their own agent and mode, and hears back from them', { timeout: 30000 }, async () => {
+	const storage = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-team-session-test-'));
+	globalThis.__otrionTestVscode = {
+		env: {},
+		workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: 'file', fsPath: storage }, name: 'work' }], getConfiguration: () => ({ get: (key, fallback) => key.endsWith('Allowed') || (key === 'enabledAgents' ? ['grok'] : fallback) }) },
+		window: {}, commands: {}, Uri: { file: fsPath => ({ scheme: 'file', fsPath }) },
+	};
+	const hooks = registerHooks({
+		resolve: (specifier, context, next) => specifier === 'vscode' ? { url: 'otrion-test:vscode', shortCircuit: true } : next(specifier, context),
+		load: (url, context, next) => url === 'otrion-test:vscode'
+			? { format: 'module', source: 'export const { env, workspace, Uri, window, commands } = globalThis.__otrionTestVscode; export const l10n = { t: text => text };', shortCircuit: true }
+			: next(url, context),
+	});
+	const { createSession } = require(path.join(extension, 'out', 'chatSession.js'));
+	const { TeamHub, memberRoles, plainPrompt } = require(path.join(extension, 'out', 'orchestration.js'));
+	const { TeamServer } = require(path.join(extension, 'out', 'teamServer.js'));
+	const remembered = new Map();
+	const context = { extension: { packageJSON: { version: '0.1.0' } }, globalState: { get: (key, fallback) => remembered.get(key) ?? fallback, update: async (key, value) => { remembered.set(key, value); } } };
+	const command = { command: process.execPath, args: ['-e', agent], env: process.env };
+	const store = { launch: async () => ({ ...command, baseArgs: [], env: {} }), sessionCommand: async () => command };
+	const records = new Map();
+	const tabs = new Map();
+	const membersOf = id => [...records.values()].filter(record => record.member?.parent === id);
+	// The wiring a window gives its sessions.
+	const hub = new TeamHub({
+		team: id => records.get(id)?.team,
+		member: id => records.get(id)?.member,
+		members: id => membersOf(id).map(record => ({ id: record.id, title: record.localTitle, member: record.member })),
+		add(conductor, member, setup, title) {
+			mount({ id: member.name, agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: title, setup: { model: setup.model, mode: setup.mode }, cwd: records.get(conductor).cwd });
+			return member.name;
+		},
+		async prompt(id, text) {
+			void tabs.get(id).send([{ type: 'text', text }]);
+			return undefined;
+		},
+		stop: id => tabs.get(id).stop(),
+		busy: id => tabs.get(id).busy,
+		waiting: id => tabs.get(id).awaitingInput,
+		changed() {},
+	});
+	const server = new TeamServer(path.join(storage, 'team'), (session, tool, input) => hub.call(session, tool, input));
+	function mount(record) {
+		records.set(record.id, record);
+		tabs.set(record.id, createSession(context, store, record, () => {}, () => {}, {
+			tools: async () => record.team ? [await server.tools(record.id, memberRoles(record.team))] : [],
+			turnEnded: end => hub.turnEnded(record.id, end),
+		}));
+	}
+	try {
+		const team = { name: 'Feature team', conductor: { agent: 'claude' }, worker: { agent: 'codex', mode: 'auto' }, reviewer: { agent: 'grok', mode: 'read' } };
+		mount({ id: 'conductor', agent: 'claude', pendingFirstPrompt: true, messages: [], team });
+		void tabs.get('conductor').send([{ type: 'text', text: 'Ship part A' }]);
+		await until(() => records.get('conductor').messages.length === 4 && !tabs.get('conductor').busy, 'the conductor to hear from its team');
+		const rows = id => records.get(id).messages.map(row => [row.role, plainPrompt(row.text)]);
+		assert.deepStrictEqual({
+			conductor: rows('conductor'), worker: rows('worker-1'), reviewer: rows('reviewer-1'),
+			states: membersOf('conductor').map(record => [record.member.name, record.member.state, record.member.reported]),
+			// What a role is set up with stays out of how the user's own chats start.
+			preferences: [...remembered.keys()].filter(key => key.startsWith('sessionOptions.')),
+			offered: remembered.get('agentOptions.v1.codex'),
+		}, {
+			conductor: [['You', 'Ship part A'], ['Claude Code', 'Delegated.'], ['You', 'Team report'],
+				['Claude Code', 'Heard from ### worker-1 · Build A — finished and ### reviewer-1 · Review A — finished']],
+			worker: [['You', 'Build part A.'], ['Codex', 'Did "Build part A." in auto mode.']],
+			reviewer: [['You', 'Review part A.'], ['Grok Build', 'Did "Review part A." in read mode.']],
+			states: [['worker-1', 'done', true], ['reviewer-1', 'done', true]],
+			preferences: [],
+			offered: { model: undefined, mode: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }, { value: 'read', name: 'Read Only' }] },
+		});
+	} finally {
+		for (const tab of tabs.values()) { tab.dispose(); }
+		server.dispose();
+		hooks.deregister();
+		delete globalThis.__otrionTestVscode;
+		await fs.rm(storage, { recursive: true, force: true });
+	}
+});

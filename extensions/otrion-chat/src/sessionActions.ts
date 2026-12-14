@@ -22,7 +22,6 @@ export function nativeDeleteArgs(agent: AgentId, id: string) {
 
 /** Persist references to approved local programs, never copy a command line from the webview. */
 export interface SessionAccess {
-	additionalDirectories?: string[];
 	mcpServers?: { name: string; url?: string }[];
 }
 
@@ -44,27 +43,26 @@ export function resolveResources(access?: SessionAccess): SessionResources {
 			if (program) { mcpServers.push({ name, command: program.command, args: program.args ?? [], env: [] }); }
 		}
 	}
-	return { additionalDirectories: access?.additionalDirectories, mcpServers };
+	return { mcpServers };
 }
 
 export function sessionMenuModel(record: SessionRecord, client: AcpClient, native?: NativeCommand) {
 	const { agent, remoteId, cwd } = record;
-	const { fork, title, directories, http, delete: remove } = client.features;
+	const { fork, title, http, delete: remove } = client.features;
 	const saved = !!remoteId && !record.pendingFirstPrompt;
 	const cli = !!(native && remoteId && nativeDeleteArgs(agent, remoteId));
-	const folders = record.resources?.additionalDirectories ?? [];
 	const servers = record.resources?.mcpServers ?? [];
 	const programs = [...localServers()].filter(([name]) => !servers.some(server => server.name === name))
 		.map(([name, program]) => ({ name, argv: [program.command, ...program.args ?? []] }));
 	return { saved, agent, remoteId, cwd, title: record.localTitle ?? record.title ?? firstPrompt(record.messages), syncTitle: title,
 		fork: saved && fork, terminal: saved && agent === 'grok' && cli && !fork && !native?.env.XAI_API_KEY,
-		remove: saved && (remove || cli), directories, http, folders, servers, programs };
+		remove: saved && (remove || cli), http, servers, programs };
 }
 
 export type SessionMenuModel = ReturnType<typeof sessionMenuModel>;
 export interface SessionAction {
 	key: string;
-	action: 'title' | 'delete' | 'fork' | 'terminal' | 'folder' | 'removeFolder' | 'http' | 'stdio' | 'removeServer' | 'toggleServer';
+	action: 'title' | 'delete' | 'fork' | 'terminal' | 'http' | 'stdio' | 'removeServer' | 'toggleServer';
 	value?: string;
 	url?: string;
 	confirmed?: boolean;
@@ -78,24 +76,9 @@ export async function sessionActions(record: SessionRecord, client: AcpClient, n
 	const features = client.features;
 	const args = native && nativeDeleteArgs(agent, remoteId);
 	const model = sessionMenuModel(record, client, native);
-	const folders = [...model.folders];
 	const servers = [...model.servers];
 	const name = item.value;
 	switch (item.action) {
-		case 'folder': {
-			if (!model.directories) { return; }
-			const [folder] = await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
-				openLabel: vscode.l10n.t('Grant session access'), defaultUri: vscode.Uri.file(cwd) }) ?? [];
-			if (!folder || !current() || folder.scheme !== 'file' || folder.fsPath === cwd || folders.includes(folder.fsPath)) { return; }
-			folders.push(folder.fsPath);
-			break;
-		}
-		case 'removeFolder': {
-			const index = folders.findIndex(folder => folder === name);
-			if (index < 0) { return; }
-			folders.splice(index, 1);
-			break;
-		}
 		case 'removeServer': {
 			const index = servers.findIndex(server => server.name === name);
 			if (index < 0) { return; }
@@ -151,6 +134,6 @@ export async function sessionActions(record: SessionRecord, client: AcpClient, n
 		}
 		default: return;
 	}
-	record.resources = { additionalDirectories: folders, mcpServers: servers };
+	record.resources = { mcpServers: servers };
 	return { action: 'reconnect' };
 }

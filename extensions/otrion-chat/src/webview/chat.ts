@@ -37,9 +37,10 @@ interface SessionMetadata {
 	optionRequest?: number;
 	connected: boolean;
 	workspace?: string;
-	workingFolders?: string[];
-	canAddFolder?: boolean;
-	folderKey?: string;
+	/** The folders of the VS Code workspace. */
+	folders?: { path: string; name: string }[];
+	/** Whether the session can still move to another folder. */
+	canMove?: boolean;
 	cwd?: string;
 }
 let metadata: SessionMetadata = { options: [], configuring: false, connected: false };
@@ -205,7 +206,12 @@ function beginConfiguration() {
 	updateComposer();
 }
 
-type SessionChoice = { id: string; label: string; detail?: string; cwd?: string; agent?: string; updatedAt?: string; active?: boolean };
+type SessionChoice = { id: string; label: string; detail?: string; cwd?: string; agent?: string; updatedAt?: string; active?: boolean;
+	/** The heading a choice of the new session menu goes under. */
+	group?: string;
+	/** Set on an orchestrator that needs an agent that is not enabled. Its detail says which. */
+	unavailable?: boolean; };
+const teamBar = createTeamBar();
 const sessionTools = createSessionTools();
 const workspaceControls = createWorkspaceControls();
 const sessionMenu = element('session-menu');
@@ -265,8 +271,10 @@ function renderSessionChoices(sidebar = false) {
 	for (const item of sidebar ? sidebarChoices : sessionChoices) {
 		if (!(item.label + ' ' + (item.detail ?? '') + ' ' + (item.cwd ?? '')).toLowerCase().includes(query)) { continue; }
 		const date = sessionDate(item.updatedAt);
-		if ((sidebar || menuKind === 'history') && date.group !== group) {
-			group = date.group;
+		const starting = !sidebar && menuKind === 'new';
+		const section = starting ? item.group ?? '' : date.group;
+		if (section && section !== group) {
+			group = section;
 			const key = 'group:' + group;
 			const heading = previous.get(key) ?? document.createElement('h3');
 			if (heading.textContent !== group) { heading.textContent = group; }
@@ -285,7 +293,8 @@ function renderSessionChoices(sidebar = false) {
 				post({ type: !sidebar && menuKind === 'new' ? 'newSession' : 'openHistory', sidebar, id: item.id });
 			});
 		}
-		const content = JSON.stringify([item.agent, item.label, item.detail, item.cwd, date.age]);
+		const note = starting ? item.unavailable ? item.detail ?? '' : '' : date.age;
+		const content = JSON.stringify([item.agent, item.label, item.detail, item.cwd, note, item.unavailable]);
 		if (choiceContent.get(button) !== content) {
 			button.replaceChildren();
 			sessionLogo(button, item.agent ?? item.id);
@@ -293,12 +302,13 @@ function renderSessionChoices(sidebar = false) {
 			label.textContent = item.label;
 			button.append(label);
 			button.title = [item.detail, item.label, item.cwd].filter(Boolean).join('\n');
-			button.setAttribute('aria-label', [item.detail, item.label, date.age].filter(Boolean).join(' · '));
+			button.setAttribute('aria-label', [item.detail, item.label, starting ? '' : date.age].filter(Boolean).join(' · '));
 			if (item.detail) {
 				const detail = document.createElement('small');
-				detail.textContent = date.age;
+				detail.textContent = note;
 				button.append(detail);
 			}
+			button.classList.toggle('unavailable', !!item.unavailable);
 			choiceContent.set(button, content);
 		}
 		if (item.active) { button.setAttribute('aria-current', 'true'); } else { button.removeAttribute('aria-current'); }
@@ -355,7 +365,7 @@ function openSettingsMenu(id: 'model' | 'mode') {
 modelButton.addEventListener('click', () => openSettingsMenu('model'));
 modeButton.addEventListener('click', () => openSettingsMenu('mode'));
 window.addEventListener('blur', () => {
-	if (!element('model-panel').hidden || (!contextPanel.hidden && !workspaceControls.changing)) { showPanel(); }
+	if (!element('model-panel').hidden || !contextPanel.hidden) { showPanel(); }
 });
 contextButton.addEventListener('click', event => {
 	const opening = contextPanel.hidden && element('session-actions').hidden;
@@ -394,7 +404,7 @@ for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data
 	});
 }
 document.addEventListener('pointerdown', event => {
-	if (!(event.target instanceof Element) || event.target.closest('.popover, #model, #mode, #context, #home-new')) { return; }
+	if (!(event.target instanceof Element) || event.target.closest('.popover, #model, #mode, #folder, #context, #home-new')) { return; }
 	if (input.contains(event.target) && element('model-panel').hidden && element('mode-panel').hidden) { return; }
 	showPanel();
 }, true);
@@ -844,7 +854,7 @@ window.addEventListener('message', ({ data }) => {
 	} else if (data.type === 'installedTools' && data.tabId === tabId) {
 		sessionTools.installed(data.key, data.entries, data.warning);
 	} else if (data.type === 'sessionActionResult' && data.tabId === tabId) {
-		if (!workspaceControls.result(data)) { sessionTools.result(data); }
+		sessionTools.result(data);
 	} else if (data.type === 'sessionMenu') {
 		const dismiss = !sessionMenu.hidden && menuKind === data.menu && sessionMenu.classList.contains('from-home') === !!data.home;
 		showPanel();
@@ -858,6 +868,8 @@ window.addEventListener('message', ({ data }) => {
 		historySearch.hidden = menuKind !== 'history';
 		element('history-close').hidden = historySearch.hidden;
 		element('session-menu-title').textContent = menuKind === 'new' ? 'New session' : 'Sessions';
+		element('team-settings').hidden = menuKind !== 'new';
+		element('team-settings').textContent = sessionChoices.some(item => item.group === 'Orchestrators') ? 'Manage Orchestrators' : 'Set Up an Orchestrator';
 		renderSessionChoices();
 		sessionMenu.classList.toggle('from-home', !!data.home);
 		element('home-new').setAttribute('aria-expanded', String(!!data.home));
@@ -873,10 +885,13 @@ window.addEventListener('message', ({ data }) => {
 	} else if (data.type === 'dismissHistory') {
 		if (menuKind === 'history') { showPanel(); }
 		refreshSidebar();
+	} else if (data.type === 'team') {
+		teamBar.update(data.tabId, data.team, tabId);
 	} else if (data.type === 'empty') {
 		element('agent-drop').hidden = true;
 		showPanel();
 		tabId = '';
+		teamBar.show('');
 		loaded = false;
 		busy = false;
 		renderDecision(undefined, '');
@@ -922,6 +937,7 @@ window.addEventListener('message', ({ data }) => {
 		if (tabId !== data.tabId) {
 			showPanel();
 			tabId = data.tabId;
+			teamBar.show(tabId);
 			lastCaret = undefined;
 			renderDraft(drafts[tabId] ?? '');
 		}
@@ -955,6 +971,10 @@ window.addEventListener('message', ({ data }) => {
 });
 
 element('retry-connection').addEventListener('click', () => post({ type: 'options' }));
+element('team-settings').addEventListener('click', () => {
+	showPanel();
+	post({ type: 'settings', target: 'orchestrators' });
+});
 element('configure').addEventListener('click', () => post({ type: trusted ? 'settings' : 'trust' }));
 document.querySelector('footer > form')!.addEventListener('submit', event => {
 	event.preventDefault();

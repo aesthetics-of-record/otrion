@@ -8,3 +8,7 @@ Other=기타:
 SourceFile=%1 원본 파일
 OpenWithCodeContextMenu=%1(으)로 열기
 UpdatingVisualStudioCode=Visual Studio Code 업데이트 중...
+AgentServiceRunning=%1에서 에이전트 세션이 아직 실행 중입니다
+AgentServiceRunningDetail=%1은(는) 창을 닫은 뒤에도 백그라운드 서비스에서 에이전트 세션을 계속 실행합니다. 계속하려면 이 서비스를 종료해야 합니다.%n%n진행 중인 응답은 사라집니다. 대화는 저장되어 있으므로 나중에 이어서 진행할 수 있습니다.
+AgentServiceStop=세션을 종료하고 계속(&S)
+AgentServiceStillRunning=%1에서 에이전트 세션이 백그라운드에서 아직 실행 중입니다. 계속하려면 세션을 종료해야 합니다.

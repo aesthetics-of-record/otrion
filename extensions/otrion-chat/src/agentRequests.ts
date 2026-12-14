@@ -80,11 +80,22 @@ function valid(field: Field, options: Choice[] | undefined, value: unknown) {
 	}
 }
 
+/** A request an agent is waiting on, by its RPC id. */
+export type PendingDecision = [number | string, { item: Decision; sessionId?: string; requestId?: number }];
+
 /** Incoming RPC ids belong to the agent. Only a one-use random key crosses the webview boundary. */
 export class AgentRequests {
-	private readonly pending = new Map<number | string, { item: Decision; sessionId?: string; requestId?: number }>();
+	private readonly pending = new Map<PendingDecision[0], PendingDecision[1]>();
 	constructor(private readonly write: (response: object) => void, private readonly changed: (receipt?: string) => void) {}
 	get current(): Decision | undefined { return this.pending.values().next().value?.item; }
+
+	/** The requests that still wait for an answer, for a client that takes the agent over. */
+	pendingDecisions(): PendingDecision[] { return [...this.pending]; }
+
+	/** Takes over the requests an earlier client left unanswered. */
+	restore(decisions: PendingDecision[]) {
+		for (const [id, entry] of decisions) { this.pending.set(id, entry); }
+	}
 
 	add(id: number | string, permission: boolean, params: AgentRequest, known: boolean, child?: string) {
 		if (this.pending.has(id)) { return; }

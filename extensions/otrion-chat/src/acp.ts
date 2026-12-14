@@ -1,19 +1,17 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { once } from 'node:events';
 import { isAbsolute } from 'node:path';
-import { createInterface, type Interface } from 'node:readline';
 
 import { agents, type AgentId } from './agentCatalog';
-
-import { AgentRequests } from './agentRequests';
+import type { SessionActivity } from './agentDaemon';
+import { AgentRequests, type PendingDecision } from './agentRequests';
+import { spawnAgent, type AgentLauncher, type AgentTransport } from './agentTransport';
 import type { ContentBlock, ToolContent, ChatMessage } from './transcript';
 
 export interface SessionResources {
 	additionalDirectories?: string[];
 	mcpServers?: ({ type: 'http'; name: string; url: string; headers: never[] }
-		| { name: string; command: string; args: string[]; env: never[] })[];
+		| { name: string; command: string; args: string[]; env: { name: string; value: string }[] })[];
 }
 
 export interface SessionUpdate {
@@ -109,16 +107,37 @@ interface PendingRequest {
 	timer?: NodeJS.Timeout;
 }
 
+type LegacyOption = { currentValue: string; options: { value: string; name: string; description?: string }[] };
+
+/** What a client has to know to carry on with an agent that another client started. */
+export interface ParkedAgent {
+	nextId: number;
+	sessionId: string;
+	/** The request of the turn that was running. */
+	promptId?: number;
+	configOptions: { category?: string; id?: string }[];
+	legacyOptions: ['mode' | 'model', LegacyOption][];
+	children: [string, string][];
+	resources: SessionResources;
+	canClose: boolean;
+	features: AcpClient['features'];
+	supportsImages: boolean;
+	supportsEmbeddedContext: boolean;
+	supportsSteering: boolean;
+	requests: PendingDecision[];
+}
+
 export class AcpClient {
-	#process: ChildProcessWithoutNullStreams;
-	#lines: Interface;
+	readonly #transport: AgentTransport;
 	#pending = new Map<number, PendingRequest>();
+	/** The request of the turn that is running. */
+	#promptId?: number;
 	#nextId = 0;
 	#closed = false;
 	#codexAppServer = false;
 	#sessionId?: string;
 	#configOptions: { category?: string; id?: string }[] = [];
-	#legacyOptions = new Map<'mode' | 'model', { currentValue: string; options: { value: string; name: string; description?: string }[] }>();
+	#legacyOptions = new Map<'mode' | 'model', LegacyOption>();
 	// Some adapters publish usage or settings before replying to session/new.
 	#initialUpdates = new Map<string, SessionUpdate[]>();
 	get closed() { return this.#closed; }
@@ -130,22 +149,73 @@ export class AcpClient {
 	#canClose = false;
 	features = { fork: false, title: false, delete: false, directories: false, http: false, history: false };
 
-	constructor(private readonly id: AgentId, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void, private readonly onRequest?: (receipt?: string) => void) {
+	/** `launch` decides where the agent runs. By default it is a child of this process. */
+	constructor(private readonly id: AgentId, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, onUpdate: (update: SessionUpdate) => void, private readonly onClose?: () => void, private readonly onRequest?: (receipt?: string) => void, launch: AgentLauncher = spawnAgent) {
 		this.#onUpdate = onUpdate;
-		this.#process = spawn(command, args, {
-			cwd,
-			env: id === 'codex' ? { ...env, INITIAL_AGENT_MODE: 'read-only', NO_BROWSER: '1' } : env,
-			stdio: ['pipe', 'pipe', 'pipe'],
-			windowsHide: true,
+		this.#transport = launch(command, args, cwd, id === 'codex' ? { ...env, INITIAL_AGENT_MODE: 'read-only', NO_BROWSER: '1' } : env);
+		this.#transport.open(line => this.#receive(line), error => this.dispose(error));
+	}
+
+	/**
+	 * Carries on with an agent the background service kept running. The lines the agent wrote
+	 * since it was parked arrive after this returns, as if nothing had happened in between.
+	 */
+	static resume(id: AgentId, transport: AgentTransport, parked: ParkedAgent, onUpdate: (update: SessionUpdate) => void, onClose?: () => void, onRequest?: (receipt?: string) => void) {
+		const client = new AcpClient(id, '', [], '', {}, onUpdate, onClose, onRequest, () => transport);
+		client.#nextId = parked.nextId;
+		client.#sessionId = parked.sessionId;
+		client.#configOptions = parked.configOptions;
+		client.#legacyOptions = new Map(parked.legacyOptions);
+		for (const [child, title] of parked.children) { client.#children.set(child, title); }
+		client.#resources = parked.resources;
+		client.#canClose = parked.canClose;
+		client.features = parked.features;
+		client.supportsImages = parked.supportsImages;
+		client.supportsEmbeddedContext = parked.supportsEmbeddedContext;
+		client.supportsSteering = parked.supportsSteering;
+		client.requests.restore(parked.requests);
+		if (parked.promptId !== undefined) {
+			const id = parked.promptId;
+			client.#promptId = id;
+			client.resumedPrompt = new Promise((resolve, reject) => client.#pending.set(id, { resolve, reject }));
+		}
+		return client;
+	}
+
+	/** The turn that was running when the agent was parked, when this client resumed one. */
+	resumedPrompt?: Promise<{ stopReason?: string }>;
+
+	/**
+	 * Stops handling the agent without stopping it, and leaves it with the background service for
+	 * the next window that opens `key`. Requests that are waiting for the agent never settle.
+	 * Returns nothing, and changes nothing, for an agent that only this process can run.
+	 */
+	park(key: string, session: object, label: string) {
+		const transport = this.#transport;
+		if (this.#closed || !this.#sessionId || !transport.park) { return undefined; }
+		const agent: ParkedAgent = {
+			nextId: this.#nextId, sessionId: this.#sessionId, promptId: this.#promptId, configOptions: this.#configOptions,
+			legacyOptions: [...this.#legacyOptions], children: [...this.#children], resources: this.#resources, canClose: this.#canClose,
+			features: this.features, supportsImages: this.supportsImages, supportsEmbeddedContext: this.supportsEmbeddedContext,
+			supportsSteering: this.supportsSteering, requests: this.requests.pendingDecisions(),
+		};
+		this.#closed = true;
+		for (const { timer } of this.#pending.values()) { clearTimeout(timer); }
+		this.#pending.clear();
+		return transport.park(key, JSON.stringify({ agent, session }), {
+			promptId: agent.promptId, label, defer: this.onRequest ? ['session/request_permission', 'elicitation/create'] : [],
+			waiting: agent.requests.map(([id]) => id),
 		});
-		this.#process.stderr.resume();
-		this.#lines = createInterface({ input: this.#process.stdout });
-		this.#lines.on('line', line => this.#receive(line));
-		this.#process.on('error', (error: NodeJS.ErrnoException) => this.dispose(error.code === 'ENOENT'
-			? new Error('Agent executable not found. Open Otrion Settings to install it.')
-			: error));
-		this.#process.stdin.on('error', () => this.dispose(new Error('The ACP agent connection closed.')));
-		this.#process.on('close', code => this.dispose(new Error(`ACP agent disconnected (${code ?? 'terminated'}).`)));
+	}
+
+	/** Announces the options the agent last reported, for a client that resumed it. */
+	republishOptions() {
+		if (this.#configOptions.length || this.#legacyOptions.size) { this.#publishOptions(); }
+	}
+
+	/** Tells other windows what this session is doing. */
+	report(activity: SessionActivity, label: string) {
+		if (!this.#closed) { this.#transport.report?.(activity, label); }
 	}
 
 	supportsImages = false;
@@ -192,10 +262,13 @@ export class AcpClient {
 
 	/** Let the current writer exit before moving its executable or reopening its session. */
 	async shutdown() {
-		const exited = !this.#closed && this.#process.pid
-			? once(this.#process, 'close', { signal: AbortSignal.timeout(5000) }) : undefined;
+		const running = !this.#closed;
 		this.dispose();
-		await exited;
+		if (running) {
+			let timer: NodeJS.Timeout | undefined;
+			await Promise.race([this.#transport.exited, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+			clearTimeout(timer);
+		}
 	}
 
 	// Used only by a dedicated Codex app-server process. Both protocols use JSON-RPC over stdio.
@@ -370,10 +443,12 @@ export class AcpClient {
 	}
 
 	prompt(prompt: PromptPart[]) {
-		return this.#request('session/prompt', {
+		const result = this.#request('session/prompt', {
 			sessionId: this.#sessionId,
 			prompt,
 		});
+		if (!this.#closed) { this.#promptId = this.#nextId; }
+		return result;
 	}
 
 	async steer(prompt: PromptPart[]) {
@@ -399,9 +474,7 @@ export class AcpClient {
 		}
 		this.#closed = true;
 		this.requests.cancel();
-		this.#lines.close();
-		this.#process.stdin.end();
-		this.#process.kill();
+		this.#transport.kill();
 		for (const { reject, timer } of this.#pending.values()) {
 			clearTimeout(timer);
 			reject(error);
@@ -412,7 +485,7 @@ export class AcpClient {
 
 	#write(message: object) {
 		if (this.#closed) { return; }
-		this.#process.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+		this.#transport.write(JSON.stringify({ jsonrpc: '2.0', ...message }));
 	}
 
 	#request(method: string, params: object, timeout?: number): Promise<AcpResult> {
@@ -480,6 +553,7 @@ export class AcpClient {
 			return;
 		}
 		const pending = this.#pending.get(message.id);
+		if (message.id === this.#promptId) { this.#promptId = undefined; }
 		if (pending) {
 			this.#pending.delete(message.id);
 			this.requests.cancel({ requestId: message.id });
