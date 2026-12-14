@@ -67,6 +67,8 @@ Name: "hungarian"; MessagesFile: "{#RepoDir}\build\win32\i18n\Default.hu.isl,{#R
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl,{#RepoDir}\build\win32\i18n\messages.tr.isl" {#LocalizedLanguageFile("trk")}
 
 [InstallDelete]
+; Discard a cancelled or failed update before extracting another build into the same staging directory.
+Type: filesandordirs; Name: "{app}\_"; Check: HasStagedUpdate
 Type: filesandordirs; Name: "{app}\{#VersionedResourcesFolder}\resources\app\out"; Check: IsNotBackgroundUpdate
 Type: filesandordirs; Name: "{app}\{#VersionedResourcesFolder}\resources\app\plugins"; Check: IsNotBackgroundUpdate
 Type: filesandordirs; Name: "{app}\{#VersionedResourcesFolder}\resources\app\extensions"; Check: IsNotBackgroundUpdate
@@ -1379,6 +1381,11 @@ begin
   Result := '{#VersionedResourcesFolder}' <> '';
 end;
 
+function HasStagedUpdate(): Boolean;
+begin
+  Result := not IsVersionedUpdate() and FileExists(ExpandConstant('{app}\_\{#ExeBasename}.exe'));
+end;
+
 // Don't allow installing conflicting architectures
 function InitializeSetup(): Boolean;
 var
@@ -1622,10 +1629,23 @@ begin
   Result := FileExists(ExpandConstant('{param:cancel}'))
 end;
 
+// Inno still processes [Run] entries after an exception in ssPostInstall.
+var
+  UpdateApplied: Boolean;
+  UpdateFailed: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  if UpdateFailed then
+    Result := 1
+  else
+    Result := 0;
+end;
+
 function ShouldRunAfterUpdate(): Boolean;
 begin
   if IsBackgroundUpdate() then
-    Result := not LockFileExists()
+    Result := UpdateApplied and not LockFileExists()
   else
     Result := True;
 end;
@@ -1895,6 +1915,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   UpdateResultCode: Integer;
+  UpdateStarted: Boolean;
 	StartServiceResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
@@ -1934,16 +1955,27 @@ begin
       Log('Application appears not to be running.');
 
       if not SessionEndFileExists() and not CancelFileExists() then begin
+        UpdateFailed := True;
+        if not FileExists(AddBackslash(GetDestDir('')) + GetExeBasename('')) then begin
+          Log('Staged update executable is missing. Aborting update.');
+          DeleteFile(ExpandConstant('{app}\updating_version'));
+          Exit;
+        end;
         StopTunnelServiceIfNeeded();
         // {#NameShort} asks before it quits for an update and stops the agent sessions itself.
         // This covers a service that outlived an application which did not get to do that.
         StopAgentService();
         Log('Invoking inno_updater for background update');
-        Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"{app}\{#ExeBasename}.exe" ' + BoolToStr(LockFileExists()) + ' "{cm:UpdatingVisualStudioCode}"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
+        UpdateStarted := Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"{app}\{#ExeBasename}.exe" ' + BoolToStr(LockFileExists()) + ' "{cm:UpdatingVisualStudioCode}"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
         DeleteFile(ExpandConstant('{app}\updating_version'));
-        Log('inno_updater completed successfully');
+        UpdateApplied := UpdateStarted and (UpdateResultCode = 0);
+        UpdateFailed := not UpdateApplied;
+        if UpdateFailed then
+          Log('inno_updater failed with code ' + IntToStr(UpdateResultCode))
+        else
+          Log('inno_updater completed successfully');
         #if "system" == InstallTarget
-          if IsVersionedUpdate() then begin
+          if UpdateApplied and IsVersionedUpdate() then begin
             KillContextMenuComSurrogate();
             Log('Invoking inno_updater to remove previous installation folder');
             Exec(ExpandConstant('{app}\{#VersionedResourcesFolder}\tools\inno_updater.exe'), ExpandConstant('"--gc" "{app}\{#ExeBasename}.exe" "{#VersionedResourcesFolder}" "{#ExeBasename}.exe"'), '', SW_SHOW, ewWaitUntilTerminated, UpdateResultCode);
@@ -1973,7 +2005,7 @@ begin
 
 #ifdef CopilotShim
     // Background updates publish the shim only after inno_updater has applied the update.
-    if IsNotBackgroundUpdate() or (not SessionEndFileExists() and not CancelFileExists()) then
+    if IsNotBackgroundUpdate() or UpdateApplied then
       CopilotPostInstall();
 #endif
   end;
