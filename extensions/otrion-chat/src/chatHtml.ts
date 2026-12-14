@@ -10,6 +10,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	const icon = (path: string) => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
 	const placeholder = 'Ask about your code, @ for context, / for commands…';
 	const arrow = icon('M12 19V5m-6 6 6-6 6 6');
+	const gitIcon = icon('M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6 M18 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6c0 5-8 2-10 7');
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${web.cspSource} https: data:; style-src ${web.cspSource} 'nonce-${nonce}'; script-src ${web.cspSource};">
@@ -31,6 +32,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				${icon('m9 6 6 6-6 6')}
 				<span id="team-name"></span><span id="team-summary" role="status"></span>
 			</button>
+			<span id="team-git" class="team-badge" role="note" tabindex="0" aria-describedby="team-git-panel" hidden></span>
 			<button type="button" id="team-stop" title="Stop Team" aria-label="Stop Team" hidden><span class="square"></span></button>
 		</div>
 		<div id="team-progress" aria-hidden="true"></div>
@@ -39,6 +41,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 			<div id="team-members" role="group" aria-label="Team sessions"></div>
 		</div>
 	</nav>
+	<div id="team-git-panel" role="tooltip" class="popover git-panel" hidden></div>
 	<main id="thread" hidden>
 		<section id="welcome" aria-label="New conversation">
 			<img src="${resource(media, 'orbit.svg')}" alt="">
@@ -112,10 +115,18 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 				<button id="folder" type="button" aria-controls="context-panel" aria-haspopup="true" aria-label="Session folder" hidden>${icon('M3 7V5h6l2 2h10v12H3z')}<span id="folder-name"></span></button>
 				<span class="controls-spacer"></span>
 				<button type="button" id="jump-request" hidden>Review</button>
+				<button id="git" type="button" class="icon-button" aria-label="Checking Git status…" aria-describedby="git-panel" aria-controls="git-panel" aria-haspopup="dialog" aria-expanded="false" disabled>${gitIcon}${icon('M5 5l14 14M19 5 5 19')}</button>
 				<button id="send" class="primary" type="submit" aria-label="Send message" title="Send message (Enter)" disabled>${arrow}</button>
 				<button id="stop" class="primary" type="button" aria-label="Stop response" title="Stop response" hidden><span class="square"></span></button>
 			</div>
 		</form>
+		<section id="git-panel" class="popover git-panel" role="tooltip" hidden>
+			<div id="git-details"></div>
+			<div id="git-actions" class="setup-actions" hidden>
+				<button type="button" id="git-refresh">Refresh</button>
+				<button type="button" id="git-init" hidden>Initialize Repository…</button>
+			</div>
+		</section>
 		<section id="context-panel" class="popover menu-choices" aria-labelledby="context-title" hidden>
 			<h2 id="context-title">Add context</h2>
 			<button type="button" data-add="attach">${icon('M8 13l7-7a3 3 0 0 1 4.2 4.2l-9 9a5 5 0 0 1-7.1-7.1l9.2-9.2m-6.2 12.2a1.4 1.4 0 0 0 2 2l8.4-8.4')}<span>Files</span></button>

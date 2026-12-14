@@ -35,6 +35,8 @@ interface TeamEntry {
 
 interface TeamState {
 	name: string;
+	git?: import('../gitState').GitState;
+	cwd?: string;
 	members: TeamEntry[];
 	profiles?: string[];
 	elapsed?: number;
@@ -49,7 +51,12 @@ interface TeamState {
  */
 function teamPrompt(text: string): { text: string; fromConductor?: boolean; report?: string } {
 	const report = /^\s*<otrion-team-report>\n?(?<body>[\s\S]*?)\n?<\/otrion-team-report>\s*$/.exec(text);
-	if (report?.groups) { return { text: 'Team report', report: report.groups.body }; }
+	if (report?.groups) {
+		const body = report.groups.body
+			.replace(/\r?\n\r?\n<otrion-team from="workspace">[^<]*<\/otrion-team>\s*$/, '')
+			.replace(/\r?\n\r?\n<otrion-team role="conductor" reminder="true">[^<]*<\/otrion-team>\s*$/, '');
+		return { text: 'Team report', report: body };
+	}
 	const brief = /\s*<otrion-team(?<attributes>\s[^>]*)?>[\s\S]*<\/otrion-team>\s*$/.exec(text);
 	if (!brief) { return { text }; }
 	return { text: text.slice(0, brief.index), fromConductor: !/^Message from (?:worker|reviewer)-\d+\n/.test(text) && /\sfrom="conductor"/.test(brief.groups?.attributes ?? '') };
@@ -114,7 +121,7 @@ function taskActions(member: TeamEntry, profiles: string[]) {
 	const running = ['working', 'input', 'queued', 'blocked'].includes(member.state);
 	if (running && member.role !== 'conductor') { actions.append(button('Stop task', 'stop')); }
 	if (member.canRetry) { actions.append(button('Retry', 'retry')); }
-	if ((member.canDiff && !['blocked', 'queued'].includes(member.state)) || member.worktree) { actions.append(button('View changes', 'diff')); }
+	if (member.worktree ? member.canDiff !== false : member.canDiff && !['blocked', 'queued'].includes(member.state)) { actions.append(button('View changes', 'diff')); }
 	if (member.worktree) {
 		actions.append(button('Open folder', 'open'));
 		if (!running && !member.supersededBy) {
@@ -288,6 +295,7 @@ function enableTeamNavigation(list: HTMLElement) {
 /** Keep the transcript usable in a narrow sidebar. The strip maps one segment to each current assignment. */
 function createTeamBar() {
 	const bar = element('team-bar');
+	const git = createGitIndicator('team-git');
 	const toggle = element<HTMLButtonElement>('team-toggle');
 	const panel = element('team-panel');
 	const name = element('team-name');
@@ -467,6 +475,7 @@ function createTeamBar() {
 	function render(tab: string) {
 		const team = shown.tab === tab ? shown.team : undefined;
 		bar.hidden = !team;
+		git.render(team?.git, team?.cwd);
 		window.clearInterval(timer);
 		if (!team) { return; }
 		const tick = () => {

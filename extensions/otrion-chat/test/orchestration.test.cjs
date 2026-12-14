@@ -9,10 +9,16 @@ const readline = require('node:readline');
 const { test } = require('node:test');
 
 const extension = path.resolve(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'));
-const { TeamHub, readOrchestrators, plainPrompt, conductorBrief, reportState, memberFiles, inlineBrief } = require(path.join(extension, 'out', 'orchestration.js'));
+const { agents } = require(path.join(extension, 'out', 'agentCatalog.js'));
+const { TeamHub, readOrchestrators, plainPrompt, workspaceBrief, conductorBrief, reportState, memberFiles, inlineBrief } = require(path.join(extension, 'out', 'orchestration.js'));
 const { TeamServer } = require(path.join(extension, 'out', 'teamServer.js'));
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+/** Normal completion. Pass a raw reply instead when testing a thin report. */
+function report(summary = 'Completed the task.') {
+	return { reply: 'Summary: ' + summary + '\nChanges: Reviewed the assigned files.\nVerification: node --test passed.\nOpen issues: None.' };
+}
 
 function reportClock(t) {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -51,6 +57,8 @@ function team(setup = {}) {
 		waiting: () => false,
 		steer: setup.steer,
 		needsApply: setup.needsApply,
+		gitState: async () => setup.git === false ? { kind: 'none' } : { kind: 'repo', branch: 'main' },
+		changes: setup.changes ?? (async () => ''),
 		changed() {},
 	});
 	const end = async (id, turn) => {
@@ -61,6 +69,48 @@ function team(setup = {}) {
 	const call = (tool, input = {}) => hub.call('conductor', tool, input).catch(error => 'Error: ' + error.message);
 	return { hub, sessions, conductor, end, call };
 }
+
+test('Team prompts fold the current workspace and repeat full conductor guidance only on first use or change', () => {
+	const conductor = {};
+	const folder = '/tmp/Team project';
+	for (const [git, expected] of [
+		[{ kind: 'none' }, 'not a Git repository'],
+		[{ kind: 'no-commit' }, 'no commits'],
+		[{ kind: 'repo', branch: 'main' }, 'repo (main)'],
+		[{ kind: 'repo', branch: 'c001deed', detached: true }, 'repo (c001deed)'],
+		[{ kind: 'unavailable', reason: 'Git timed out.' }, 'unavailable: Git timed out.'],
+		[{ kind: 'none' }, 'not a Git repository'],
+	]) {
+		const status = 'Workspace: ' + folder + ' · Git: ' + expected;
+		const first = workspaceBrief(folder, git, conductor);
+		assert.equal(first.status, status);
+		conductor.lastGitStatus = first.status;
+		const next = workspaceBrief(folder, git, conductor);
+		const member = workspaceBrief(folder, git);
+		for (const { brief } of [first, next, member]) {
+			assert.equal(brief.split('\n')[3], status);
+			assert.equal(plainPrompt('Do this' + brief), 'Do this');
+			assert.equal(plainPrompt('<otrion-team-report>\nResults' + brief + '\n</otrion-team-report>'), 'Team report');
+		}
+		if (git.kind === 'repo') {
+			assert.equal(first.brief, next.brief);
+			assert.equal(member.brief, first.brief);
+			assert.equal(first.brief.trim().split('\n').length, 3);
+			continue;
+		}
+		assert.match(first.brief, /Isolation is unavailable.*shared folder.*overlapping or undeclared files run one at a time/);
+		assert.match(first.brief, /precise files.*files: \[\] for read-only/);
+		assert.match(first.brief, /changes tool returns file lists without diffs or line counts/);
+		assert.match(first.brief, /Do not ask workers to commit, branch or use worktrees.*git init or create commits unless the user asks/);
+		assert.equal(first.brief.includes('Ask the user before committing'), git.kind === 'no-commit');
+		assert.match(next.brief, /Shared folder only/);
+		assert.equal(next.brief.trim().split('\n').length, 4);
+		assert.match(member.brief, /Do not use Git commands.*Do not run git init or commit/);
+		assert.match(member.brief, /Others may edit.*only your declared files/);
+		assert.match(member.brief, /cannot compute diffs.*List every file you changed precisely/);
+	}
+	assert.match(workspaceBrief(folder, { kind: 'repo', branch: 'main' }, undefined, true).brief, /Git: repo \(worktree\)/);
+});
 
 test('Unknown scope stays exclusive after observed edits. Read-only tasks run alongside it until they edit', async () => {
 	const { sessions, hub, call, end } = team();
@@ -77,10 +127,10 @@ test('Unknown scope stays exclusive after observed edits. Read-only tasks run al
 	assert.deepEqual(reader.member.files, []);
 	assert.deepEqual(memberFiles(reader.member), ['unexpected.ts']);
 	await call('delegate', { task: 'Wait', files: ['unexpected.ts'] });
-	await end('worker-1', {});
+	await end('worker-1', report());
 	assert.equal(sessions.get('worker-2').busy, true);
 	assert.equal(sessions.get('worker-4').member.reason, 'Files in use by worker-3');
-	await end('worker-3', {});
+	await end('worker-3', report());
 	assert.equal(sessions.get('worker-4').busy, true);
 });
 
@@ -90,6 +140,62 @@ test('Auto isolates an undeclared worker but allows a concurrent shared read-onl
 	await call('delegate', { task: 'Unknown' });
 	await call('delegate', { task: 'Read', files: [] });
 	assert.deepEqual([1, 2, 3].map(n => sessions.get('worker-' + n).member.isolated), [false, true, false]);
+});
+
+test('Without Git, auto serializes overlapping and unknown scopes while disjoint tasks still run together', async () => {
+	const { sessions, call, end } = team({ isolation: 'auto', git: false });
+	const worker = n => sessions.get('worker-' + n);
+	const results = await Promise.all([['a.ts'], ['a.ts'], undefined, ['b.ts']].map((files, i) => call('delegate', { task: 'Task ' + i, files })));
+	assert.match(results[1], /Files in use by worker-1.*Isolation unavailable.*not a Git repository.*shared folder/);
+	assert.ok(results[1].includes(worker(2).member.reason));
+	assert.deepEqual([1, 2, 3, 4].map(n => worker(n).member.isolated), [false, false, false, false]);
+	assert.deepEqual([1, 2, 3, 4].map(n => worker(n).busy), [true, false, false, true]);
+	await end('worker-1', report());
+	assert.equal(worker(2).busy, true);
+	await end('worker-2', report());
+	assert.equal(worker(3).busy, false);
+	await end('worker-4', report());
+	assert.equal(worker(3).busy, true);
+});
+
+test('Without Git, isolated workers use the shared folder one at a time and disclose the fallback', async t => {
+	const flush = reportClock(t);
+	const { sessions, conductor, hub, call, end } = team({ isolation: 'isolated', git: false, worker: { agent: 'antigravity' } });
+	await call('delegate', { task: 'First', files: ['a.ts'] });
+	await call('delegate', { task: 'Second', files: ['b.ts'] });
+	const first = sessions.get('worker-1');
+	const second = sessions.get('worker-2');
+	assert.deepEqual([first.busy, second.busy, first.member.isolated, second.member.isolated], [true, false, false, false]);
+	assert.doesNotMatch(first.sent[0], /inside this Git worktree/);
+	second.member = structuredClone(second.member);
+	hub.resume('conductor');
+	await end('worker-1', report('Edited a.ts'));
+	assert.equal(second.busy, true);
+	await end('worker-2', report('Edited b.ts'));
+	await flush();
+	const reason = 'Isolation unavailable (Git: not a Git repository). Using the shared folder one task at a time.';
+	assert.equal(second.member.reason, reason);
+	assert.ok(conductor.sent[0].includes(reason));
+	assert.match(conductor.sent[0], /Edited a.ts[\s\S]*Edited b.ts/);
+});
+
+test('ACP records declared and isolated edits once without widening declarations or causing conflicts', async () => {
+	const { sessions, hub, call } = team({ isolation: 'auto' });
+	await call('delegate', { task: 'A', files: ['a.ts'] });
+	await call('delegate', { task: 'B', files: ['a.ts'] });
+	for (const id of ['worker-1', 'worker-2']) {
+		hub.observeEdit(id, 'a.ts');
+		hub.observeEdit(id, 'a.ts');
+		const member = sessions.get(id).member;
+		assert.deepEqual(member.observedFiles, ['a.ts']);
+		assert.deepEqual(memberFiles(member), ['a.ts']);
+		assert.equal(member.conflict, undefined);
+	}
+	hub.observeEdit('worker-2', 'extra.ts');
+	assert.deepEqual(sessions.get('worker-2').member.files, ['a.ts']);
+	assert.deepEqual(sessions.get('worker-2').member.observedFiles, ['a.ts', 'extra.ts']);
+	await call('delegate', { task: 'C', files: ['extra.ts'] });
+	assert.equal(sessions.get('worker-3').member.isolated, false);
 });
 
 test('ACP edits reserve unannounced files and warn both active workers of a possible overlap', async () => {
@@ -104,13 +210,140 @@ test('ACP edits reserve unannounced files and warn both active workers of a poss
 	assert.equal(sessions.get('worker-3').member.state, 'queued');
 });
 
+test('Only the conductor can request a diff, and worker reports include just the detected summary', async t => {
+	const flush = reportClock(t);
+	const summary = 'Changes detected by Otrion\nfile.ts | 1 +';
+	const diff = '\ndiff --git a/file.ts b/file.ts\n@@ -0,0 +1 @@\n+added';
+	const { conductor, call, hub, end } = team({ changes: async (id, includeDiff) => {
+		assert.equal(id, 'worker-1');
+		return summary + (includeDiff ? diff : '');
+	} });
+	await call('delegate', { task: 'Update', files: ['file.ts'] });
+	await call('delegate', { role: 'reviewer', task: 'Check' });
+	const input = { member: 'worker-1' };
+	await assert.rejects(hub.call('worker-1', 'changes', input), /Only the conductor/);
+	await assert.rejects(hub.call('reviewer-1', 'changes', input), /Only the conductor/);
+	assert.match(await call('changes', { member: 'worker-2' }), /existing member/);
+	assert.match(await call('changes', { member: 'reviewer-1' }), /choose a worker/i);
+	await end('worker-1', report('Updated file.ts'));
+	await end('reviewer-1', { reply: 'No findings.' });
+	await flush();
+	assert.match(conductor.sent[0], /Updated file.ts[\s\S]*Changes detected by Otrion\nfile.ts \| 1 \+[\s\S]*No findings/);
+	assert.doesNotMatch(conductor.sent[0], /diff --git/);
+	assert.equal(await call('changes', input), summary + diff);
+});
+
+test('While Git is summarizing, a new follow-up cannot erase the first report and stopping cancels delivery', async t => {
+	const flush = reportClock(t);
+	for (const stop of [false, true]) {
+		const summary = Promise.withResolvers();
+		let started = false;
+		const { conductor, call, hub, end } = team({ changes: async () => {
+			started = true;
+			return summary.promise;
+		} });
+		await call('delegate', { task: 'Build' });
+		await end('worker-1', report('First report'));
+		await flush();
+		assert.equal(started, true);
+		assert.deepEqual(conductor.sent, []);
+		await call('message', { member: 'worker-1', text: 'Verify' });
+		await end('worker-1', report('Second report'));
+		if (stop) { hub.stopTeam('conductor'); }
+		summary.resolve('Changes detected by Otrion');
+		await settle();
+		if (conductor.busy) { await end('conductor', {}); }
+		await flush();
+		if (stop) {
+			assert.deepEqual(conductor.sent, []);
+		} else {
+			assert.match(conductor.sent.join('\n'), /First report[\s\S]*Second report/);
+		}
+		hub.dispose();
+	}
+});
+
+test('A queued teammate follow-up preserves the unreported result across reloads, but not after delivery', async t => {
+	const flush = reportClock(t);
+	const { sessions, conductor, hub, call, end } = team();
+	await call('delegate', { task: 'Build', files: ['app.ts'] });
+	await call('delegate', { task: 'Check', files: [] });
+	const worker = sessions.get('worker-1');
+	await hub.call('worker-2', 'message', { member: 'worker-1', text: 'Verify the build' });
+	await end('worker-1', report('Implemented feature'));
+	assert.equal(worker.prompts[1], 'Message from worker-2\n\nVerify the build');
+	worker.member = structuredClone(worker.member);
+	await end('worker-1', report('Build passed'));
+	await end('worker-2', report('Checked the result'));
+	await flush();
+	assert.match(conductor.sent[0], /Implemented feature[\s\S]*Build passed[\s\S]*Checked the result/);
+	await end('conductor', {});
+	await call('message', { member: 'worker-1', text: 'Run tests' });
+	await end('worker-1', report('Tests passed'));
+	await flush();
+	assert.match(conductor.sent[1], /Tests passed/);
+	assert.doesNotMatch(conductor.sent[1], /Implemented feature|Build passed/);
+});
+
+test('A long chain of reports trims the oldest material first and keeps the latest reply intact', async () => {
+	const { sessions, call, end } = team();
+	await call('delegate', { task: 'Work' });
+	const latest = report('Latest ' + 'c'.repeat(9000));
+	await end('worker-1', report('Oldest ' + 'a'.repeat(9000)));
+	await call('message', { member: 'worker-1', text: 'Continue' });
+	await end('worker-1', report('Middle ' + 'b'.repeat(5000)));
+	await call('message', { member: 'worker-1', text: 'Finish' });
+	await end('worker-1', latest);
+	const result = sessions.get('worker-1').member.result;
+	assert.ok(result.length <= 16_000);
+	assert.ok(result.includes(latest.reply));
+	assert.ok(result.includes('b'.repeat(5000)));
+	assert.ok(!result.includes('a'.repeat(9000)));
+});
+
+test('Thin worker replies trigger one request for a complete report per turn, surviving reload', async t => {
+	const flush = reportClock(t);
+	const { sessions, conductor, call, end } = team();
+	await call('delegate', { task: 'Work' });
+	const worker = sessions.get('worker-1');
+	for (const [index, reply] of ['', 'All tests passed.' + ' \n'.repeat(100)].entries()) {
+		if (index) { await call('message', { member: 'worker-1', text: 'Another change' }); }
+		await end('worker-1', { reply });
+		await flush();
+		assert.equal(conductor.sent.length, index);
+		assert.match(worker.sent.at(-1), /Summary[\s\S]*Changes[\s\S]*Verification[\s\S]*Open issues/i);
+		worker.member = structuredClone(worker.member);
+		await end('worker-1', { reply: 'Still short.' });
+		await flush();
+		assert.equal(worker.sent.length, (index + 1) * 2);
+		assert.match(conductor.sent[index], /Still short/);
+		await end('conductor', {});
+	}
+});
+
+test('Short review verdicts, cancelled, failed and stopped turns never trigger a report request', async () => {
+	const { sessions, call, end, hub } = team();
+	await call('delegate', { task: 'Check', role: 'reviewer' });
+	await end('reviewer-1', { reply: 'No issues.' });
+	await call('delegate', { task: 'Cancelled' });
+	await end('worker-1', { cancelled: true });
+	await call('delegate', { task: 'Failed' });
+	await end('worker-2', { finished: false });
+	await call('delegate', { task: 'Stopped' });
+	hub.stopMember('worker-3');
+	await end('worker-3', { reply: 'Late response' });
+	await call('delegate', { task: 'Review', files: [] });
+	await end('worker-4', { reply: 'OTRION_REVIEW: PASS' });
+	assert.deepEqual(['reviewer-1', 'worker-1', 'worker-2', 'worker-3', 'worker-4'].map(id => sessions.get(id).sent.length), [1, 1, 1, 1, 1]);
+});
+
 test('A batch holds finished results across a reload, then debounces multiple complete batches together', async t => {
 	const flush = reportClock(t);
 	const { sessions, conductor, end, call } = team();
 	assert.match(await call('delegate', { task: 'Bad', report: 'never' }), /batch or each/);
 	await call('delegate', { task: 'A', files: [] });
 	await call('delegate', { task: 'B', files: [] });
-	await end('worker-1', { reply: 'First' });
+	await end('worker-1', report('First'));
 	await flush();
 	assert.deepEqual(conductor.sent, []);
 	for (const session of sessions.values()) {
@@ -121,10 +354,10 @@ test('A batch holds finished results across a reload, then debounces multiple co
 	assert.deepEqual([...reportState(members).held].map(m => m.name), ['worker-1']);
 	conductor.team.batch++;
 	await call('delegate', { task: 'C', files: [] });
-	await end('worker-2', { reply: 'Second' });
+	await end('worker-2', report('Second'));
 	await flush(700);
 	assert.deepEqual(conductor.sent, []);
-	await end('worker-3', { reply: 'Third' });
+	await end('worker-3', report('Third'));
 	await flush();
 	assert.equal(conductor.sent.length, 1);
 	assert.match(conductor.sent[0], /Batch 1 complete[\s\S]*Batch 2 complete[\s\S]*First[\s\S]*Second[\s\S]*Third/);
@@ -136,7 +369,7 @@ test('Failures, interruptions and messages are delivered together without releas
 	const flush = reportClock(t);
 	const { hub, sessions, conductor, end, call } = team();
 	for (const task of ['A', 'B', 'C', 'D']) { await call('delegate', { task, files: [] }); }
-	await end('worker-1', { reply: 'Keep this' });
+	await end('worker-1', report('Keep this'));
 	await end('worker-2', { finished: false, note: 'Lost connection' });
 	sessions.get('worker-3').busy = false;
 	hub.interrupt('worker-3');
@@ -147,7 +380,7 @@ test('Failures, interruptions and messages are delivered together without releas
 	assert.match(conductor.sent[0], /Which version\?[\s\S]*Lost connection[\s\S]*interrupted[\s\S]*Outstanding: worker-4/);
 	assert.doesNotMatch(conductor.sent[0], /Keep this|complete/);
 	await end('conductor', {});
-	await end('worker-4', { reply: 'Last' });
+	await end('worker-4', report('Last'));
 	await flush();
 	assert.match(conductor.sent[1], /Batch 1 complete[\s\S]*Keep this[\s\S]*Last/);
 	assert.doesNotMatch(conductor.sent[1], /Which version|Lost connection|interrupted/);
@@ -158,7 +391,7 @@ test('An undelivered report restores messages and results until a successful con
 	const { hub, sessions, conductor, end, call } = team();
 	await call('delegate', { task: 'A' });
 	await hub.call('worker-1', 'message', { member: 'conductor', text: 'Check version' });
-	await end('worker-1', { reply: 'Task result' });
+	await end('worker-1', report('Task result'));
 	conductor.broken = 'Could not start';
 	await flush();
 	assert.equal(sessions.get('worker-1').member.reported, false);
@@ -174,6 +407,43 @@ test('An undelivered report restores messages and results until a successful con
 	assert.equal(conductor.sent[1], conductor.sent[0]);
 });
 
+test('A failed conductor turn restores the original report alongside work completed during delivery', async t => {
+	const flush = reportClock(t);
+	const { conductor, sessions, call, end } = team();
+	await call('delegate', { task: 'Work' });
+	await end('worker-1', report('Original work'));
+	await flush();
+	assert.equal(conductor.busy, true);
+	await call('message', { member: 'worker-1', text: 'Run tests' });
+	await end('worker-1', report('Tests passed'));
+	conductor.team = structuredClone(conductor.team);
+	sessions.get('worker-1').member = structuredClone(sessions.get('worker-1').member);
+	await end('conductor', { finished: false });
+	await end('conductor', {});
+	await flush();
+	assert.match(conductor.sent[1], /Original work[\s\S]*Tests passed/);
+});
+
+test('A reload retries a lost conductor delivery once, including queued questions', async t => {
+	const flush = reportClock(t);
+	const { conductor, sessions, call, end, hub } = team();
+	await call('delegate', { task: 'Work' });
+	await hub.call('worker-1', 'message', { member: 'conductor', text: 'Which release?' });
+	await end('worker-1', report('Ready to ship'));
+	await flush();
+	assert.equal(conductor.busy, true);
+	conductor.team = structuredClone(conductor.team);
+	sessions.get('worker-1').member = structuredClone(sessions.get('worker-1').member);
+	conductor.busy = false;
+	hub.resume('conductor');
+	await flush();
+	assert.match(conductor.sent[1], /Which release\?[\s\S]*Ready to ship/);
+	await end('conductor', {});
+	hub.resume('conductor');
+	await flush();
+	assert.equal(conductor.sent.length, 2);
+});
+
 test('Each reports early while a busy conductor coalesces news until its turn ends', async t => {
 	const flush = reportClock(t);
 	const { sessions, conductor, end, call } = team();
@@ -181,7 +451,7 @@ test('Each reports early while a busy conductor coalesces news until its turn en
 	assert.match(await call('delegate', { title: 'Add the form', task: 'Build the login form.', report: 'each' }), /^Started worker-1/);
 	assert.match(await call('delegate', { role: 'reviewer', title: 'Check the API', task: 'Review api.ts.' }), /^Started reviewer-1/);
 	assert.match(await call('delegate', { role: 'designer', task: 'Draw it.' }), /no designer/);
-	await end('worker-1', { reply: 'Added the form in login.ts.' });
+	await end('worker-1', report('Added the form in login.ts.'));
 	await flush();
 	assert.equal(conductor.prompts.length, 0);
 	await end('conductor', { reply: 'Tasks assigned.' });
@@ -216,10 +486,10 @@ test('Tasks wait for a slot and independent tasks can overtake blocked work', as
 	assert.equal(worker(2).member.reason, 'Files in use by worker-1');
 	assert.equal(worker(4).member.reason, 'Waiting for a free slot');
 	assert.deepEqual([1, 2, 3, 4].map(n => worker(n).busy), [true, false, true, false]);
-	await end('worker-3', {});
+	await end('worker-3', report());
 	assert.equal(worker(4).busy, true);
 	assert.equal(worker(2).busy, false);
-	await end('worker-1', {});
+	await end('worker-1', report());
 	assert.equal(worker(2).busy, true);
 	assert.equal(typeof worker(1).member.elapsedMs, 'number');
 });
@@ -242,12 +512,12 @@ test('Failed prerequisites block dependents. Reassignment keeps history and redi
 	assert.equal(sessions.get('worker-3').member.attempt, 2);
 	assert.equal(sessions.get('worker-2').member.state, 'queued');
 	assert.match(await call('message', { member: 'worker-1', text: 'try' }), /worker-3 instead/);
-	await end('worker-3', { reply: 'Recovered' });
+	await end('worker-3', report('Recovered'));
 	assert.equal(sessions.get('worker-2').busy, true);
 	await end('conductor', {});
 	await flush();
 	assert.equal(conductor.sent.length, 1);
-	await end('worker-2', { reply: 'Dependent finished' });
+	await end('worker-2', report('Dependent finished'));
 	await flush();
 	assert.match(conductor.sent[1], /Batch 1 complete[\s\S]*Dependent finished[\s\S]*Recovered/);
 	await assert.rejects(hub.retry('worker-3'), /failed, interrupted or stopped/);
@@ -266,7 +536,7 @@ test('Auto isolates overlapping edits and keeps cross-workspace dependents block
 	assert.match(hub.instructions('worker-2'), /inside this Git worktree/);
 	assert.match(hub.instructions('reviewer-1'), /inside this Git worktree/);
 	assert.equal(sessions.get('reviewer-1').member.state, 'queued');
-	await end('worker-2', {});
+	await end('worker-2', report());
 	assert.equal(sessions.get('reviewer-1').busy, true);
 	assert.equal(sessions.get('worker-3').member.reason, 'Apply changes from worker-2');
 	await flush();
@@ -290,7 +560,7 @@ test('Members can queue, steer and contact their conductor, but cannot assign or
 	assert.deepEqual(steered, [['worker-2', 'Message from worker-1\n\nNew schema']]);
 	assert.match(await send('worker-2', 'Extra test'), /^Queued/);
 	assert.equal(sessions.get('worker-2').prompts.length, 1);
-	await end('worker-2', {});
+	await end('worker-2', report());
 	assert.equal(sessions.get('worker-2').prompts[1], 'Message from worker-1\n\nExtra test');
 	await send('conductor', 'Which schema?');
 	await flush();
@@ -302,14 +572,14 @@ test('Auto review holds claimed files, reuses sessions for fixes and releases de
 	await call('delegate', { task: 'A', files: ['foo'] });
 	await call('delegate', { task: 'B', files: ['foo'] });
 	await call('delegate', { task: 'C', files: [], dependsOn: ['worker-1'] });
-	await end('worker-1', { reply: 'Done' });
+	await end('worker-1', report('Done'));
 	assert.equal(sessions.get('reviewer-1').member.workspaceOf, 'worker-1');
 	assert.equal(sessions.get('reviewer-1').busy, true);
 	assert.equal(sessions.get('worker-2').busy, false);
 	assert.equal(sessions.get('worker-3').busy, false);
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: FIX\nAdd tests' });
 	assert.match(sessions.get('worker-1').prompts.at(-1), /Add tests/);
-	await end('worker-1', { reply: 'Added tests.' });
+	await end('worker-1', report('Added tests.'));
 	assert.equal(sessions.get('reviewer-1').prompts.length, 2);
 	assert.equal(sessions.get('worker-2').busy, false);
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: PASS' });
@@ -323,44 +593,43 @@ test('Automatic review holds even an each report through fixes and shares the or
 	await call('delegate', { task: 'A', files: ['a.ts'], report: 'each' });
 	await call('delegate', { task: 'B', files: [] });
 	conductor.team.batch++;
-	await end('worker-1', { reply: 'Initial' });
+	await end('worker-1', report('Initial'));
 	await flush();
 	assert.equal(sessions.get('reviewer-1').member.batch, 1);
 	assert.match(hub.instructions('reviewer-1'), /OTRION_REVIEW: PASS/);
 	assert.doesNotMatch(sessions.get('reviewer-1').sent[0], /OTRION_REVIEW: PASS/);
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: FIX\nMissing tests' });
 	await flush();
-	await end('worker-1', { reply: 'Repaired' });
+	await end('worker-1', report('Repaired'));
 	await flush();
 	assert.equal(conductor.sent.length, 0);
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: PASS' });
 	await flush();
-	assert.match(conductor.sent[0], /Repaired[\s\S]*PASS[\s\S]*Outstanding: worker-2/);
-	assert.doesNotMatch(conductor.sent[0], /Initial|Missing tests|Batch 1 complete/);
+	assert.match(conductor.sent[0], /Initial[\s\S]*Repaired[\s\S]*PASS[\s\S]*Outstanding: worker-2/);
+	assert.doesNotMatch(conductor.sent[0], /Batch 1 complete/);
 });
 
-test('The default batch includes the final automatic review and suppresses intermediate verdicts', async t => {
+test('The default batch preserves the work and repair reports and gives the latest verdict first', async t => {
 	const flush = reportClock(t);
 	const { call, end, conductor } = team({ autoFix: true });
 	await call('delegate', { task: 'A' });
-	await end('worker-1', { reply: 'Draft' });
+	await end('worker-1', report('Draft'));
 	await flush();
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: FIX\nRefine' });
 	await flush();
-	await end('worker-1', { reply: 'Final' });
+	await end('worker-1', report('Final'));
 	await flush();
 	assert.deepEqual(conductor.sent, []);
 	await end('reviewer-1', { reply: 'OTRION_REVIEW: PASS' });
 	await flush();
-	assert.match(conductor.sent[0], /Batch 1 complete[\s\S]*Final[\s\S]*PASS/);
-	assert.doesNotMatch(conductor.sent[0], /Draft|FIX/);
+	assert.match(conductor.sent[0], /Batch 1 complete[\s\S]*Draft[\s\S]*Final[\s\S]*OTRION_REVIEW: PASS[\s\S]*OTRION_REVIEW: FIX[\s\S]*Refine/);
 });
 
 test('An exhausted review is surfaced without an unbounded loop', async () => {
 	const { call, end, sessions } = team({ autoFix: true, reviewCycles: 1 });
 	await call('delegate', { task: 'A' });
 	for (let i = 0; i < 2; i++) {
-		await end('worker-1', { reply: 'Updated' });
+		await end('worker-1', report('Updated'));
 		await end('reviewer-1', { reply: 'OTRION_REVIEW: FIX\nNeeds tests' });
 	}
 	assert.equal(sessions.get('worker-1').prompts.length, 2);
@@ -376,7 +645,7 @@ test('Stopping the team during host setup prevents a late assignment or report f
 		const first = call('delegate', { task: 'A' });
 		if (delayed === 'conductor') {
 			await first;
-			await end('worker-1', { reply: 'Done' });
+			await end('worker-1', report('Done'));
 			await flush();
 		}
 		hub.stopTeam('conductor');
@@ -395,25 +664,91 @@ test('A queued peer message remains ordered behind prior messages and cannot byp
 		assert.match(await hub.call('worker-1', 'message', { member: 'worker-2', text }), /Queued/);
 	}
 	assert.equal(sessions.get('worker-2').busy, false);
-	await end('worker-1', { reply: 'Schema v2' });
+	await end('worker-1', report('Schema v2'));
 	assert.match(sessions.get('worker-2').prompts[0], /Schema v1[\s\S]*Use v2 instead/);
-	assert.match(sessions.get('worker-2').sent[0], /worker-1: Schema v2/);
-	assert.doesNotMatch(sessions.get('worker-2').prompts[0], /worker-1: Schema v2/);
+	assert.match(sessions.get('worker-2').sent[0], /worker-1: Summary: Schema v2/);
+	assert.doesNotMatch(sessions.get('worker-2').prompts[0], /worker-1: Summary: Schema v2/);
 });
 
-test('Unverified members get a folded initial brief and only task context on follow-ups', async () => {
-	const { call, end, sessions, hub } = team({ worker: { agent: 'antigravity', description: 'Investigate' } });
-	await call('delegate', { task: 'Read', files: ['src/a.ts'] });
-	const worker = sessions.get('worker-1');
-	assert.match(worker.sent[0], /<otrion-team role="worker"[\s\S]*Investigate[\s\S]*src\/a.ts/);
-	assert.doesNotMatch(hub.instructions('worker-1'), /src\/a.ts/);
-	await end('worker-1', {});
+test('Only Claude Code relies on MCP instructions, up to 3000 characters', () => {
+	const ids = ['claude', 'codex', 'antigravity', 'grok'];
+	assert.deepEqual(ids.map(id => agents[id].mcpInstructions), [true, false, false, false]);
+	assert.equal(agents.claude.mcpInstructionsLimit, 3000);
+	const brief = 'x'.repeat(3000);
+	assert.deepEqual(ids.map(id => inlineBrief(id, brief)), ['', brief, brief, brief]);
+	assert.equal(inlineBrief('claude', brief + 'x'), brief + 'x');
+});
+
+test('MCP role summaries fit on one short line and stay out of inline prompts', async () => {
+	const { call, hub } = team();
+	await call('delegate', { task: 'Implement' });
+	await call('delegate', { task: 'Review', role: 'reviewer' });
+	for (const id of ['conductor', 'worker-1', 'reviewer-1']) {
+		const role = id.split('-')[0];
+		const brief = hub.instructions(id);
+		const inline = inlineBrief('codex', brief);
+		const summary = brief.slice(0, brief.indexOf('\n\n<otrion-team '));
+		assert.ok(summary.startsWith('Otrion team ' + role));
+		assert.ok(summary.length <= 240);
+		assert.doesNotMatch(summary, /[\r\n]/);
+		assert.ok(inline.startsWith('\n\n<otrion-team role="' + role + '"'));
+		assert.equal(brief, summary + inline);
+		assert.equal(plainPrompt('Task' + inline), 'Task');
+	}
+});
+
+test('Briefs require complete final reports and follow-ups still cover the whole assignment', async () => {
+	const { call, end, sessions, hub } = team({ worker: { agent: 'claude' } });
+	await call('delegate', { task: 'Implement' });
+	await call('delegate', { task: 'Review', role: 'reviewer' });
+	const brief = hub.instructions('worker-1');
+	assert.match(brief, /Summary[\s\S]*Changes[\s\S]*file[\s\S]*Verification[\s\S]*command[\s\S]*result[\s\S]*Open issues[\s\S]*not verified/i);
+	assert.match(brief, /only[\s\S]*final message|final message[\s\S]*only/i);
+	assert.doesNotMatch(brief, /briefly report/i);
+	assert.match(hub.instructions('reviewer-1'), /verdict[\s\S]*severity[\s\S]*file:line[\s\S]*impact/i);
+	assert.match(hub.instructions('conductor'), /\bchanges\b/);
+	await end('worker-1', report());
 	await call('message', { member: 'worker-1', text: 'Continue' });
-	assert.match(worker.sent[1], /Follow-up[\s\S]*src\/a.ts/);
-	assert.doesNotMatch(worker.sent[1], /Investigate/);
-	assert.deepEqual(worker.prompts, ['Read', 'Continue']);
-	const long = 'x'.repeat(2049);
-	assert.deepEqual(['grok', 'claude', 'codex'].map(id => inlineBrief(id, long)), [long, '', '']);
+	const followUp = sessions.get('worker-1').sent[1];
+	assert.match(followUp, /complete[\s\S]*(?:whole|entire) assignment/i);
+	assert.doesNotMatch(followUp, /reminder="true"/);
+});
+
+test('Only workers without usable MCP instructions get a folded brief and follow-up reminders', async () => {
+	for (const agent of ['codex', 'antigravity', 'grok', 'claude']) {
+		const { call, end, sessions, hub } = team({ worker: { agent, description: 'Investigate' } });
+		await call('delegate', { task: 'Read', files: ['src/a.ts'] });
+		const worker = sessions.get('worker-1');
+		assert.equal(/<otrion-team role="worker"[\s\S]*Investigate[\s\S]*src\/a.ts/.test(worker.sent[0]), agent !== 'claude');
+		assert.doesNotMatch(hub.instructions('worker-1'), /src\/a.ts/);
+		await end('worker-1', report());
+		await call('message', { member: 'worker-1', text: 'Continue' });
+		assert.match(worker.sent[1], /Follow-up[\s\S]*src\/a.ts/);
+		assert.equal(/<otrion-team role="worker"[^>]*reminder="true"[\s\S]*Verification/.test(worker.sent[1]), agent !== 'claude');
+		assert.doesNotMatch(worker.sent[1], /Investigate/);
+		assert.deepEqual(worker.prompts, ['Read', 'Continue']);
+	}
+});
+
+test('Only conductors without usable MCP instructions receive a folded reminder on every report', async t => {
+	const flush = reportClock(t);
+	for (const agent of ['codex', 'antigravity', 'grok', 'claude']) {
+		const { call, end, conductor } = team({ conductor: { agent } });
+		for (let i = 1; i <= 2; i++) {
+			await call('delegate', { task: 'Task ' + i });
+			await end('worker-' + i, report());
+			await flush();
+			const prompt = conductor.sent.at(-1);
+			assert.equal(plainPrompt(prompt), 'Team report');
+			const reminder = /<otrion-team role="conductor" reminder="true">([\s\S]*?)<\/otrion-team>/.exec(prompt);
+			assert.equal(!!reminder, agent !== 'claude');
+			if (reminder) {
+				assert.match(reminder[1], /changes/);
+				assert.ok(reminder[1].trim().split('\n').length <= 8);
+			}
+			await end('conductor', {});
+		}
+	}
 });
 
 test('Worker roster and review policy survive storage, retaining legacy first profile and bounded options', () => {
@@ -479,7 +814,7 @@ test('Stopping is the user taking over: a stopped team sends its conductor nothi
 	const afterStop = conductor.prompts.length;
 	// The next news tells the conductor about the stopped members as well.
 	await call('delegate', { role: 'worker', title: 'Third', task: 'Do the third part.' });
-	await end('worker-3', { reply: 'Did the third part.' });
+	await end('worker-3', report('Did the third part.'));
 	await flush();
 	const status = await call('status');
 	// A member whose session cannot start is not waited for.
@@ -488,7 +823,7 @@ test('Stopping is the user taking over: a stopped team sends its conductor nothi
 		stopped: [true, true],
 		afterStop: 0,
 		reports: ['Team report'],
-		status: '- worker-1 · First — stopped by the user\n- worker-2 · Second — stopped by the user\n- worker-3 · Third — finished\n  Did the third part.',
+		status: '- worker-1 · First — stopped by the user\n- worker-2 · Second — stopped by the user\n- worker-3 · Third — finished\n' + report('Did the third part.').reply.replace(/^/gm, '  '),
 		unstarted: 'Error: Could not start worker-1: Codex is not enabled.',
 	});
 });
@@ -500,7 +835,7 @@ test('Orchestrators that cannot run are dropped, and team instructions stay out 
 		{ id: 'a', name: 'Same id', conductor: { agent: 'claude' }, worker: { agent: 'claude' } },
 		'nonsense',
 	]);
-	const brief = conductorBrief({ name: 'Feature team', conductor: { agent: 'claude' }, worker: { agent: 'codex' } });
+	const brief = inlineBrief('codex', conductorBrief({ name: 'Feature team', conductor: { agent: 'codex' }, worker: { agent: 'codex' } }));
 	assert.deepStrictEqual({ stored, prompt: plainPrompt('Add a login form' + brief), report: plainPrompt('<otrion-team-report>\n### worker-1 · A — finished\n\nDone.\n</otrion-team-report>'), reviewer: /reviewer/.test(brief) }, {
 		stored: [{ id: 'a', name: 'Feature team', conductor: { agent: 'claude', model: 'opus', mode: undefined }, worker: { agent: 'codex', model: undefined, mode: undefined }, reviewer: undefined }],
 		prompt: 'Add a login form',
@@ -555,7 +890,7 @@ test('The tools of a conductor reach the window that holds its session, also aft
 			roles: listed.tools[0].inputSchema.properties.role.enum, delegated, refused, afterReload, unknown: unknown.code, calls,
 			command: [tools.name, path.basename(tools.args[0]), tools.env],
 		}, {
-			server: ['2025-06-18', 'otrion-team', { tools: {} }], tools: ['delegate', 'message', 'status', 'stop', 'retry'],
+			server: ['2025-06-18', 'otrion-team', { tools: {} }], tools: ['delegate', 'message', 'status', 'stop', 'retry', 'changes'],
 			roles: ['worker', 'reviewer'],
 			delegated: { content: [{ type: 'text', text: 'first ran delegate' }], isError: false },
 			refused: { content: [{ type: 'text', text: 'Nobody is working.' }], isError: true },

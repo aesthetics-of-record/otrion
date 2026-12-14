@@ -16,9 +16,14 @@ function git(cwd, ...args) {
 		{ cwd, encoding: 'utf8', windowsHide: true }).trim();
 }
 
-async function fixture(t) {
+async function tempFolder(t) {
 	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'otrion worktree-')));
 	t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }));
+	return root;
+}
+
+async function fixture(t) {
+	const root = await tempFolder(t);
 	git(root, 'init', '--quiet');
 	git(root, 'config', 'core.autocrlf', 'false');
 	await fs.mkdir(path.join(root, 'project'));
@@ -31,17 +36,16 @@ async function fixture(t) {
 	return root;
 }
 
-test('A retried task owns the original checkout, its reviewer shares it and apply unblocks a dependent checkout', async t => {
+function workspaceFixture(t, cwd) {
 	const hooks = registerHooks({
 		resolve: (name, context, next) => name === 'vscode' ? { url: 'fixture:vscode', shortCircuit: true } : next(name, context),
 		load: (url, context, next) => url === 'fixture:vscode' ? {
 			format: 'module', shortCircuit: true,
-			source: 'export const workspace = { isTrusted: true, textDocuments: [] }; export const window = { showWarningMessage: async (_, __, action) => action, showInformationMessage() {} };',
+			source: 'export const workspace = { isTrusted: true, textDocuments: [] }; export const window = { showWarningMessage: async (_, __, action) => action, showInformationMessage(text) { this.message = text; } };',
 		} : next(url, context),
 	});
 	t.after(() => hooks.deregister());
 	const { TeamWorkspace } = require(path.join(extension, 'out', 'teamWorkspace.js'));
-	const cwd = await fixture(t);
 	const records = new Map([['root', { id: 'root', cwd }]]);
 	const add = (id, options) => {
 		const record = { id, cwd, member: { name: id, parent: 'root', state: 'working', role: 'worker', isolated: true, ...options } };
@@ -49,6 +53,77 @@ test('A retried task owns the original checkout, its reviewer shares it and appl
 		return record;
 	};
 	const workspace = new TeamWorkspace(records, () => [...records.values()].slice(1), () => false, () => {});
+	return { workspace, add, window: require('vscode').window };
+}
+
+for (const folder of ['plain folder', 'repository without a commit']) {
+	test('A ' + folder + ' still reports observed edits and disables Git previews', async t => {
+		const root = await tempFolder(t);
+		if (folder !== 'plain folder') { git(root, 'init', '--quiet'); }
+		const { workspace, add, window } = workspaceFixture(t, root);
+		const worker = add('worker-1', {
+			isolated: false, files: ['unobserved.txt'], observedFiles: Array.from({ length: 20 }, (_, i) => i + '.txt'),
+		});
+		assert.equal(await workspace.canIsolate('root'), false);
+		await workspace.prepare(worker);
+		assert.equal(workspace.canDiff(worker), false);
+		const summary = await workspace.changes(worker.id, false);
+		assert.match(summary, /Changes detected by Otrion\nObserved edits: 0\.txt.*8 more\nLine counts unavailable/);
+		assert.doesNotMatch(summary, /unobserved|19\.txt/);
+		assert.equal(await workspace.changes(worker.id, true), summary);
+		await workspace.action(worker, 'diff');
+		assert.match(window.message, /Git repository with a commit/);
+	});
+}
+
+test('Shared summaries distinguish observed edits from scoped Git stats and limit patch size', async t => {
+	const root = await fixture(t);
+	const cwd = path.join(root, 'project');
+	const { workspace, add } = workspaceFixture(t, cwd);
+	const worker = add('worker-1', { isolated: false, files: ['a.txt', 'unused.txt'], observedFiles: ['a.txt', '[id].txt'] });
+	add('worker-2', { isolated: false, observedFiles: ['a.txt'] });
+	add('worker-3', { observedFiles: ['a.txt'] });
+	await fs.writeFile(path.join(cwd, 'a.txt'), 'first\n');
+	await fs.writeFile(path.join(cwd, 'i.txt'), 'outside\n');
+	await fs.writeFile(path.join(cwd, '[id].txt'), 'second\n');
+	assert.equal(await workspace.canIsolate('root'), true);
+	assert.equal(workspace.canDiff(worker), true);
+	const summary = await workspace.changes(worker.id, false);
+	assert.match(summary, /Observed edits: a\.txt, \[id\]\.txt\nShared workspace vs HEAD .*pre-existing.*worker-2.*2 files changed, 2 insertions\(\+\), 1 deletion\(-\)/);
+	assert.doesNotMatch(summary, /unused|worker-3|diff --git/);
+	const patch = await workspace.changes(worker.id, true);
+	assert.ok(patch.startsWith(summary));
+	assert.match(patch, /diff --git a\/a\.txt b\/a\.txt[\s\S]*\+first/);
+	assert.match(patch, /\+second/);
+	assert.doesNotMatch(patch, /outside/);
+	await fs.writeFile(path.join(cwd, '[id].txt'), 'long line\n'.repeat(20_000));
+	const clipped = await workspace.changes(worker.id, true);
+	assert.ok(clipped.length <= 30_000);
+	assert.match(clipped, /\+long line[\s\S]*diff shortened\)$/);
+});
+
+test('Isolated summaries and changes compare to the inherited baseline, never the conductor checkout', async t => {
+	const root = await fixture(t);
+	const { workspace, add } = workspaceFixture(t, root);
+	await fs.writeFile(path.join(root, 'user.txt'), 'inherited\n');
+	const worker = add('worker-1', { dependsOn: ['prior'], observedFiles: ['user.txt'] });
+	await workspace.prepare(worker);
+	await fs.writeFile(path.join(root, 'user.txt'), 'elsewhere\n');
+	await fs.writeFile(path.join(worker.cwd, 'user.txt'), 'inherited\nadded\n');
+	const summary = await workspace.changes(worker.id, false);
+	assert.equal(workspace.canDiff(worker), true);
+	assert.match(summary, /Observed edits: user\.txt\nIsolated worktree vs base: 1 file changed, 1 insertion/);
+	assert.doesNotMatch(summary, /deletion|diff --git/);
+	const patch = await workspace.changes(worker.id, true);
+	assert.match(patch, / inherited\n\+added/);
+	assert.doesNotMatch(patch, /elsewhere/);
+	await discardWorktree(worker.member.worktree);
+	assert.match(await workspace.changes(worker.id, true), /user\.txt\nLine counts unavailable/);
+});
+
+test('A retried task owns the original checkout, its reviewer shares it and apply unblocks a dependent checkout', async t => {
+	const cwd = await fixture(t);
+	const { workspace, add } = workspaceFixture(t, cwd);
 	const first = add('worker-1');
 	await workspace.prepare(first);
 	await fs.writeFile(path.join(first.cwd, 'result.txt'), 'output');

@@ -102,7 +102,7 @@ footer > form:focus-within { border-color: var(--vscode-focusBorder); }
 }
 .controls { display: flex; align-items: center; gap: 4px; margin-top: 5px; min-width: 0; }
 #mode, #model, #folder { min-width: 0; height: 24px; padding: 0 6px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; line-height: 24px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-#context { flex: none; }
+#context, #git { flex: none; }
 .controls-spacer { flex: 1 1 0; }
 .primary { flex: none; width: 24px; height: 24px; border-radius: 50%; color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
 .primary:hover:enabled { background: var(--vscode-button-hoverBackground); }
@@ -112,6 +112,30 @@ footer > form:focus-within { border-color: var(--vscode-focusBorder); }
 .popover { position: absolute; z-index: 1; bottom: 100%; left: 10px; right: 10px; max-width: 360px; max-height: 50vh; overflow: auto; padding: 12px; margin-bottom: 5px; border-radius: 9px; border: 1px solid var(--vscode-editorWidget-border, var(--line)); background: var(--vscode-editorWidget-background, var(--surface)); box-shadow: 0 5px 18px var(--vscode-widget-shadow); }
 .popover h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; }
 .popover p { font-size: 11px; line-height: 1.5; margin: 8px 0 0; color: var(--muted); }
+#git { position: relative; anchor-name: --git-trigger; }
+#git > svg:first-child { stroke-width: 2; }
+#git[aria-expanded=true] { background: var(--vscode-toolbar-hoverBackground); }
+#git > svg + svg { display: none; }
+#git:is([data-kind=none], [data-kind=unavailable]) > svg + svg {
+	display: block; position: absolute; right: 4px; bottom: 4px; width: 10px; height: 10px;
+	stroke-width: 4; color: var(--vscode-foreground);
+}
+#git[data-kind=no-commit]::after {
+	content: ''; position: absolute; right: 6px; bottom: 6px; width: 6px; height: 6px;
+	border-radius: 50%; background: var(--vscode-editorWarning-foreground);
+}
+.git-panel {
+	position: fixed; inset: auto; right: clamp(5px, anchor(right) - 28px, 100vw - 315px); width: min(310px, calc(100vw - 10px));
+	margin: 0; overflow-wrap: anywhere; border-color: var(--vscode-contrastBorder, var(--vscode-editorWidget-border, var(--line)));
+}
+.git-panel p { font-size: 12px; color: var(--vscode-foreground); }
+.git-panel .git-path { font: 11px/1.5 var(--mono); color: var(--vscode-descriptionForeground); }
+#git-panel { position-anchor: --git-trigger; bottom: calc(anchor(top) + 4px); }
+#git-actions { justify-content: end; }
+#git-refresh { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
+#git-refresh:hover { background: var(--vscode-button-secondaryHoverBackground); }
+#team-git { anchor-name: --team-git-trigger; cursor: help; font-size: 11px; line-height: 18px; color: var(--team-warn); }
+#team-git-panel { position-anchor: --team-git-trigger; top: calc(anchor(bottom) + 4px); }
 #model-options label { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; font-size: 12px; }
 #model-options input { accent-color: var(--accent); }
 @media (max-width: 240px) { #thread { padding: 0 8px; } footer { padding: 0 5px 5px; } .controls { gap: 1px; } }
@@ -668,6 +692,8 @@ body {
 	.team-caption .agent-icon { display: none; }
 }
 @container (max-width: 270px) {
+	.team-heading:has(#team-git:not([hidden])) #team-toggle { display: grid; grid-template-columns: auto minmax(0, 1fr); height: auto; gap: 0 4px; text-align: start; }
+	.team-heading:has(#team-git:not([hidden])) #team-summary { grid-column: 2; margin: 0; font-size: 11px; }
 	.task-node > [role=group] { --step: 12px; }
 	.team-caption { flex-direction: column; align-items: start; gap: 0; }
 	.team-meta { margin-inline-start: 0; }

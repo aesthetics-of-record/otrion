@@ -8,7 +8,8 @@ import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, t
 import type { AgentLauncher, AgentTransport } from './agentTransport';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
-import { conductorBrief, inlineBrief, plainPrompt, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
+import { conductorBrief, inlineBrief, plainPrompt, workspaceBrief, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
+import { gitState } from './gitState';
 import { rememberAgentOptions } from './agentOptions';
 import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
@@ -132,6 +133,10 @@ export interface SessionHost {
 	tools?(): Promise<NonNullable<SessionResources['mcpServers']>>;
 	/** A turn is over and no queued message follows it. */
 	turnEnded?(end: TurnEnd): void;
+	/** Preserve the member's reply and get the rules for a queued user follow-up. */
+	continueMember?(reply: string): string;
+	/** Reviewers can share another member's worktree. */
+	inWorktree?(): boolean;
 	/** A queued task must not connect before it has a working directory. */
 	unavailable?(): string | undefined;
 	observeEdit?(path: string): void;
@@ -148,13 +153,17 @@ interface ParkedState {
 	steering?: string;
 }
 
+function emptyWorkspace(context: vscode.ExtensionContext) {
+	return vscode.Uri.joinPath(context.globalStorageUri, 'empty-workspace');
+}
+
 export async function workspaceDirectory(context: vscode.ExtensionContext) {
 	const folder = defaultFolder();
 	if (folder) {
 		if (folder.uri.scheme !== 'file') { throw new Error(vscode.l10n.t('Open a local, SSH, or dev container folder to use agent chat.')); }
 		return folder.uri.fsPath;
 	}
-	const dir = vscode.Uri.joinPath(context.globalStorageUri, 'empty-workspace');
+	const dir = emptyWorkspace(context);
 	await vscode.workspace.fs.createDirectory(dir);
 	return dir.fsPath;
 }
@@ -217,8 +226,10 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function sessionDirectory() {
+		if (record.cwd) { return record.cwd; }
 		const folder = defaultFolder();
-		return record.cwd ?? (folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined);
+		if (!folder) { return emptyWorkspace(context).fsPath; }
+		return folder.uri.scheme === 'file' ? folder.uri.fsPath : undefined;
 	}
 
 	/** Agents keep a conversation under one working directory, so a session can only change folder before its first prompt. */
@@ -668,6 +679,23 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (!steering) { removeQueued(id); snapshot(); }
 	}
 
+	async function addWorkspaceBrief(parts: PromptPart[], message: ChatMessage) {
+		if ((!record.team && !record.member) || !record.cwd) { return; }
+		const git = await gitState(record.cwd, true);
+		const { status, brief } = workspaceBrief(record.cwd, git, record.team, !!record.member?.worktree || host.inWorktree?.());
+		const last = parts.at(-1);
+		const end = '\n</otrion-team-report>';
+		if (record.team && parts.length === 1 && last?.type === 'text' && last.text.startsWith('<otrion-team-report>') && last.text.endsWith(end)) {
+			// Keep the report wrapper outermost so both transcript renderers still fold it.
+			last.text = message.text = last.text.slice(0, -end.length) + brief + end;
+		} else {
+			parts.push({ type: 'text', text: brief });
+			message.text += brief;
+			message.parts?.push({ type: 'text', text: brief });
+		}
+		return status;
+	}
+
 	async function send(input: unknown, queuedId?: string) {
 		// Messages sent while an option change is applied use the new option.
 		while (configuring && !disposed) { await configuration; }
@@ -688,7 +716,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			return;
 		}
 		const id = selected;
-		const brief = record.team && !record.team.briefed ? inlineBrief(id, conductorBrief(record.team)) : undefined;
+		// Restored deliveries already carry the report's own folded conductor reminder.
+		const brief = record.team && !record.team.briefed && !pendingMessage.text.startsWith('<otrion-team-report>')
+			? inlineBrief(id, conductorBrief(record.team)) : undefined;
 		if (brief) {
 			parts.push({ type: 'text', text: brief });
 			pendingMessage.text += brief;
@@ -714,8 +744,12 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				if (!queuedId) { emit({ type: 'restoreDraft', tabId: record.id, parts: input }); }
 				return;
 			}
+			const gitStatus = await addWorkspaceBrief(parts, pendingMessage);
+			if (active.cancelled || disposed || !allowed(id) || !vscode.workspace.isTrusted) { return; }
+			if (gitStatus) { dirtyRows.add(messages.lastIndexOf(pendingMessage)); }
 			record.pendingFirstPrompt = false;
 			if (record.team) {
+				record.team.lastGitStatus = gitStatus;
 				record.team.briefed = true;
 				record.team.batch = (record.team.batch ?? 0) + 1;
 			}
@@ -781,11 +815,13 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		await steering;
 		turn = undefined;
 		snapshot();
+		const reply = messages.slice(active.start).findLast(row => !row.kind && row.role !== 'You' && row.role !== 'Connection')?.text;
 		if (advance && !active.cancelled && queue.length && !queue[0].uncertain) {
-			await send(queue[0].input, queue[0].id);
+			const { input, id } = queue[0];
+			const context = record.member && !disposed && host.continueMember?.(reply ?? '');
+			await send(context ? [...input, { type: 'text', text: context }] : input, id);
 		} else if (!disposed) {
 			if (outcome && !active.cancelled) { host.notify?.(outcome, failure); }
-			const reply = messages.slice(active.start).findLast(row => !row.kind && row.role !== 'You' && row.role !== 'Connection')?.text;
 			host.turnEnded?.({ cancelled: active.cancelled, finished: outcome === 'finished', reply, note: failure ?? status });
 		}
 	}
@@ -885,17 +921,22 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (!prompt) { return; }
 		steeringId = id;
 		let injected = false;
-		steering = withSelections(prompt.parts, session.supportsEmbeddedContext).then(parts => session.steer(parts)).then(outcome => {
-			if (outcome === 'injected') {
-				injected = true;
-				record.updatedAt = new Date().toISOString();
-				removeQueued(id);
-				messages.push(prompt.pendingMessage);
-			} else if (teamMessage) {
+		steering = addWorkspaceBrief(prompt.parts, prompt.pendingMessage).then(async gitStatus => {
+			if (turn?.prompting && !turn.cancelled && !disposed && vscode.workspace.isTrusted && allowed(selected)) {
+				const outcome = await session.steer(await withSelections(prompt.parts, session.supportsEmbeddedContext));
+				if (outcome === 'injected') {
+					injected = true;
+					if (record.team) { record.team.lastGitStatus = gitStatus; }
+					record.updatedAt = new Date().toISOString();
+					removeQueued(id);
+					messages.push(prompt.pendingMessage);
+				}
+			}
+			if (!injected && teamMessage) {
 				// The hub owns delivery on the next turn.
 				removeQueued(id);
 			}
-		}, () => { item.uncertain = true; }).finally(() => {
+		}).catch(() => { item.uncertain = true; }).finally(() => {
 			steering = undefined;
 			steeringId = undefined;
 			snapshot();
@@ -1000,6 +1041,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
+		get cwd() { return sessionDirectory(); },
 		steerTeam, get activity() { return turn?.activity; },
 		get awaitingInput() { return !!client?.requests.current; },
 		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, setFolder, attach, describeResources, findContext, suspend, park, adopt, dispose() { disposed = true; search?.cancel(); suspend(); } };

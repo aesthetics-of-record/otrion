@@ -6,6 +6,7 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } fro
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { gitEnvironment } from './gitState';
 
 /** Only stored by the extension host. Never take checkout paths from a webview or an agent. */
 export interface TeamWorktree {
@@ -37,23 +38,25 @@ function privateObjects(common: string, directory: string): PrivateObjects {
 }
 
 /** Git and all paths are local to the workspace extension host, including over SSH and in containers. */
-async function git(cwd: string, args: string[], index?: string, objects?: PrivateObjects) {
-	const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
-	for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
-		delete env[key];
-	}
+async function git(cwd: string, args: string[], index?: string, objects?: PrivateObjects, allowPartialPreview = false): Promise<Buffer> {
+	const env = gitEnvironment();
 	if (index) { env.GIT_INDEX_FILE = index; }
 	if (objects) {
 		env.GIT_OBJECT_DIRECTORY = objects.directory;
 		env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects.shared);
 	}
+	// The conductor sees at most 30k characters. Avoid buffering an entire large patch just to clip it.
+	const maxBuffer = allowPartialPreview ? 128 * 1024 : 16 * 1024 * 1024;
 	try {
 		const { stdout } = await run('git', ['-c', 'core.hooksPath=', '-c', 'core.quotePath=false', '-c', 'core.longpaths=true', ...args],
-			{ cwd, env, windowsHide: true, timeout: 120_000, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer' });
+			{ cwd, env, windowsHide: true, timeout: 120_000, maxBuffer, encoding: 'buffer' });
 		return stdout;
 	} catch (error) {
 		if (error.code === 'ENOENT') { throw new Error('Git or the working directory is unavailable on this host.'); }
-		if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') { throw new Error('The change is larger than 16 MB. Review it directly in the worktree.'); }
+		if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+			if (allowPartialPreview && error.stdout?.length === maxBuffer) { return error.stdout; }
+			throw new Error('The change is larger than 16 MB. Review it directly in the worktree.');
+		}
 		throw new Error(error.stderr?.toString().trim() || error.message);
 	}
 }
@@ -64,7 +67,7 @@ function inside(root: string, path: string) {
 }
 
 async function repository(cwd: string) {
-	const [root, common, directory, head] = (await git(cwd, ['rev-parse', '--show-toplevel', '--git-common-dir', '--absolute-git-dir', 'HEAD'])).toString().split(/\r?\n/);
+	const [root, common, directory, head] = (await git(cwd, ['rev-parse', '--show-toplevel', '--git-common-dir', '--absolute-git-dir', 'HEAD^{commit}'])).toString().split(/\r?\n/);
 	if (!objectId.test(head)) { throw new Error('Worktree isolation requires a Git repository with a commit.'); }
 	return { root: await realpath(root), common: await realpath(resolve(cwd, common)), directory: await realpath(directory), head };
 }
@@ -94,7 +97,7 @@ export async function createWorktree(cwd: string, includeChanges = false): Promi
 }
 
 /** Verify Git's two-way registration and our own record independently of restored session metadata. */
-async function ownedWorktree(tree: TeamWorktree) {
+async function ownedWorktree(tree: TeamWorktree, cwd?: string) {
 	if (!tree || ![tree.root, tree.path, tree.cwd].every(path => typeof path === 'string' && isAbsolute(path))
 		|| typeof tree.base !== 'string' || !objectId.test(tree.base)
 		|| !inside(tree.path, tree.cwd) || !/^[a-f0-9-]{36}$/.test(basename(tree.path))) { throw new Error(invalid); }
@@ -106,16 +109,18 @@ async function ownedWorktree(tree: TeamWorktree) {
 	const saved: TeamWorktree & { snapshot?: string } = JSON.parse(await readFile(join(worker.directory, marker), 'utf8'));
 	if (saved.root !== tree.root || saved.path !== tree.path || saved.cwd !== tree.cwd || saved.base !== tree.base) { throw new Error(invalid); }
 	if (saved.snapshot !== undefined && (typeof saved.snapshot !== 'string' || !objectId.test(saved.snapshot))) { throw new Error(invalid); }
+	if (cwd !== undefined) {
+		const project = await realpath(cwd);
+		if (!inside(tree.root, project) || relative(tree.root, project) !== relative(tree.path, tree.cwd) || await realpath(tree.cwd) !== tree.cwd) {
+			throw new Error(invalid);
+		}
+	}
 	return { base: saved.snapshot ?? tree.base, objects: saved.snapshot ? privateObjects(common, worker.directory) : undefined };
 }
 
 /** Check a restored worker's directory against the current conductor before starting a process. */
 export async function validateWorktree(tree: TeamWorktree, cwd: string): Promise<void> {
-	await ownedWorktree(tree);
-	const project = await realpath(cwd);
-	if (!inside(tree.root, project) || relative(tree.root, project) !== relative(tree.path, tree.cwd) || await realpath(tree.cwd) !== tree.cwd) {
-		throw new Error(invalid);
-	}
+	await ownedWorktree(tree, cwd);
 }
 
 /** Use an index copy. Only a private baseline needs blobs, other previews just need intent-to-add. */
@@ -152,18 +157,27 @@ async function applyPatch(cwd: string, index: string, patch: Buffer) {
 	await git(cwd, ['apply', '--whitespace=nowarn', '--', file]);
 }
 
-/** A shared checkout has no per-agent baseline. Only show the declared paths, including pre-existing edits. */
-export async function sharedDiff(cwd: string, files: string[]): Promise<string> {
+const formats = { preview: ['--stat', '--patch'], summary: ['--shortstat'], changes: ['--shortstat', '--patch'] };
+
+function preview(cwd: string, args: string[], format: keyof typeof formats, objects?: PrivateObjects) {
+	return withIndex(cwd, async index => (await git(cwd, [...diff, ...formats[format], ...args], index, objects, format === 'changes')).toString());
+}
+
+/** A shared checkout has no per-agent baseline. Only show the member's paths, including pre-existing edits. */
+export async function sharedDiff(cwd: string, files: string[], format: keyof typeof formats = 'preview', observed: string[] = []): Promise<string> {
 	const paths = files.map(file => file.replaceAll('\\', '/'));
 	if (!paths.length || paths.some(path => !path || /^([/:]|[a-z]:)/i.test(path) || path.split('/').includes('..'))) {
 		throw new Error('This task has no valid workspace-relative file scope.');
 	}
-	return withIndex(cwd, async index => (await git(cwd, [...diff, '--relative', '--stat', '--patch', 'HEAD', '--', ...paths.map(path => ':(glob)' + path)], index)).toString());
+	// Observed paths are actual filenames. For example, editing [id].ts must not include i.ts.
+	const literal = new Set(observed);
+	const specs = paths.map(path => (literal.has(path) ? ':(literal)' : ':(glob)') + path);
+	return preview(cwd, ['--relative', 'HEAD', '--', ...specs], format);
 }
 
-export async function worktreeDiff(tree: TeamWorktree): Promise<string> {
-	const { base, objects } = await ownedWorktree(tree);
-	return withIndex(tree.path, async index => (await git(tree.path, [...diff, '--stat', '--patch', base, '--'], index, objects)).toString());
+export async function worktreeDiff(tree: TeamWorktree, format: keyof typeof formats = 'preview', cwd?: string): Promise<string> {
+	const { base, objects } = await ownedWorktree(tree, cwd);
+	return preview(tree.path, [base, '--'], format, objects);
 }
 
 /** Apply as unstaged edits. Refuse overlapping changes and leave the checkout available for review. */
