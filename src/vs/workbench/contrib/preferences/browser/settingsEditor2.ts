@@ -911,6 +911,16 @@ export class SettingsEditor2 extends EditorPane {
 			}));
 		}
 
+		if (!platform.isWeb && !this.environmentService.isSessionsWindow) {
+			// Looks like the settings target tabs, and opens the settings of the Otrion chat extension.
+			const otrionSettingsBar = this._register(new ActionBar(DOM.append(headerControlsContainer, $('.settings-tabs-widget.otrion-settings-tab')), {
+				ariaLabel: localize('otrionSettingsBarAriaLabel', "Other Settings")
+			}));
+			otrionSettingsBar.push(this._register(new Action('otrion.settings.open', localize('otrionSettingsTab', "Otrion Settings"), undefined, true,
+				() => this.instantiationService.invokeFunction(accessor => accessor.get(ICommandService).executeCommand('otrion.settings.open'))
+			)));
+		}
+
 		this.controlsElement = DOM.append(this.searchContainer, DOM.$('.search-container-widgets'));
 
 		this.countElement = DOM.append(this.controlsElement, DOM.$('.settings-count-widget.monaco-count-badge.long'));

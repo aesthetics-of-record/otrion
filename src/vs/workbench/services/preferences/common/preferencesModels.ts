@@ -24,6 +24,8 @@ import { IFilterResult, IGroupFilter, IKeybindingsEditorModel, ISearchResultGrou
 import { FOLDER_SCOPES, WORKSPACE_SCOPES } from '../../configuration/common/configuration.js';
 import { createValidator } from './preferencesValidation.js';
 import { isString } from '../../../../base/common/types.js';
+import product from '../../../../platform/product/common/product.js';
+import { getHiddenSettingPatterns, withoutHiddenSettings } from './otrionHiddenSettings.js';
 
 export const nullRange: IRange = { startLineNumber: -1, startColumn: -1, endLineNumber: -1, endColumn: -1 };
 function isNullRange(range: IRange): boolean { return range.startLineNumber === -1 && range.startColumn === -1 && range.endLineNumber === -1 && range.endColumn === -1; }
@@ -207,6 +209,9 @@ export class Settings2EditorModel extends AbstractSettingsModel implements ISett
 
 	private additionalGroups: ISettingsGroup[] = [];
 	private dirty = false;
+	private readonly hiddenSettingPatterns = getHiddenSettingPatterns(product);
+	private registeredGroups: ISettingsGroup[] | undefined;
+	private shownGroups: ISettingsGroup[] = [];
 
 	constructor(
 		private _defaultSettings: DefaultSettings,
@@ -234,7 +239,11 @@ export class Settings2EditorModel extends AbstractSettingsModel implements ISett
 	get settingsGroups(): ISettingsGroup[] {
 		const groups = this._defaultSettings.getSettingsGroups(this.dirty);
 		this.dirty = false;
-		return [...groups, ...this.additionalGroups];
+		if (groups !== this.registeredGroups) {
+			this.registeredGroups = groups;
+			this.shownGroups = withoutHiddenSettings(groups, this.hiddenSettingPatterns);
+		}
+		return [...this.shownGroups, ...this.additionalGroups];
 	}
 
 	/** For programmatically added groups outside of registered configurations */

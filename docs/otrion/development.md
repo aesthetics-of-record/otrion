@@ -76,7 +76,9 @@ Edit the built-in integration in `extensions/otrion-dev-containers/`. Run `pnpm 
 
 ## Set up ACP agents
 
-Open **Otrion → Preferences → Otrion Settings** on macOS or **File → Preferences → Otrion Settings** on Windows and Linux. **Editor Settings** opens the standard editor preferences and keeps the usual keyboard shortcut.
+Open **Otrion → Preferences → Otrion Settings** on macOS or **File → Preferences → Otrion Settings** on Windows and Linux. **Editor Settings** opens the standard editor preferences and keeps the usual keyboard shortcut. It opens in an editor tab. Its **Otrion Settings** tab, beside **User** and **Workspace**, opens Otrion Settings. To open it in a centered overlay instead, set `workbench.editor.useModal` to `some`.
+
+Editor Settings leaves out the settings that have no effect in Otrion: those of the built-in chat, MCP, telemetry, Settings Sync, Cloud Changes, experiments and release notes. `settings.json` still accepts them. The list is in `src/vs/workbench/services/preferences/common/otrionHiddenSettings.ts` and follows the services that `product.json` configures.
 
 Otrion supports Antigravity, Claude Code, Codex and Grok Build over ACP. In a trusted workspace, open **Otrion Settings → Agents**. Choose **Install** for the latest stable release on the current host, then **Enable** to make it available in chat. If release metadata is unavailable during setup, Otrion uses a pinned fallback for that component. If an ACP executable is already on your PATH, choose **Enable** directly. Claude Code and Codex use Node.js and npm on your PATH. Use Node.js 24 LTS. The **…** menu includes the provider’s setup guide and the option to disable an agent.
 
