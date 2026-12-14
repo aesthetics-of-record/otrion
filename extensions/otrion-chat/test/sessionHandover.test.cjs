@@ -98,6 +98,6 @@ test('A session whose window went away carries on in the next window', { timeout
 		hooks.deregister();
 		delete globalThis.__otrionTestVscode;
 		await (last ?? await open(false))?.shutdown('test');
-		await fs.rm(storage, { recursive: true, force: true });
+		await fs.rm(storage, { recursive: true, force: true, maxRetries: 6 });
 	}
 });

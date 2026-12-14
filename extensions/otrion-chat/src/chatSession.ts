@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as vscode from 'vscode';
-import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, type SessionResources, type SessionUpdate } from './acp';
+import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, type PromptResult, type SessionResources, type SessionUpdate } from './acp';
 import type { AgentLauncher, AgentTransport } from './agentTransport';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
@@ -98,6 +98,10 @@ export interface SessionRecord {
 	team?: TeamSetup;
 	/** Set on the session of a team member: its place in the team. */
 	member?: TeamMember;
+	/** Sum of reported turn usage and most recent context occupancy, kept separate. */
+	tokens?: number;
+	contextTokens?: number;
+	teamClock?: { elapsed: number; started?: number };
 	/** The model and mode a team role was set up with. A new session starts with them. */
 	setup?: { model?: string; mode?: string };
 }
@@ -128,6 +132,9 @@ export interface SessionHost {
 	tools?(): Promise<NonNullable<SessionResources['mcpServers']>>;
 	/** A turn is over and no queued message follows it. */
 	turnEnded?(end: TurnEnd): void;
+	/** A queued task must not connect before it has a working directory. */
+	unavailable?(): string | undefined;
+	observeEdit?(path: string): void;
 }
 
 /** The part of a running session that only its window knew. */
@@ -216,7 +223,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	/** Agents keep a conversation under one working directory, so a session can only change folder before its first prompt. */
 	function movable() {
-		return !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
+		return !record.member && !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
 	}
 
 	function setFolder(path: unknown) {
@@ -296,7 +303,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			options = readSessionOptions(update.configOptions);
 			publishMetadata();
 		} else if (update.sessionUpdate === 'usage_update') {
-			// Context window and cost reports are not shown.
+			if ((record.team || record.member) && Number.isSafeInteger(update.used) && update.used! >= 0) {
+				record.contextTokens = update.used;
+			}
 		} else {
 			const backgroundTool = update.sessionUpdate === 'tool_call_update' && update.toolCallId
 				&& messages.some(row => row.toolCallId === update.toolCallId);
@@ -307,6 +316,20 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				const row = messages[index];
 				if (turn?.prompting && !turn.cancelled && index >= turn.start) {
 					turn.activity = activityForRow(row) ?? turn.activity;
+					if (record.member && record.cwd && row.kind === 'tool' && host.observeEdit) {
+						const paths = row.toolKind === 'edit' ? row.locations?.map(item => item.path) ?? [] : [];
+						if (Array.isArray(update.content)) {
+							for (const entry of update.content) {
+								if (entry.type === 'diff' && typeof entry.path === 'string') { paths.push(entry.path); }
+							}
+						}
+						for (const path of paths) {
+							const file = relative(record.cwd, resolve(record.cwd, path));
+							if (file && !isAbsolute(file) && file !== '..' && !file.startsWith('..' + sep)) {
+								host.observeEdit(file.split(sep).join('/'));
+							}
+						}
+					}
 				}
 				publishRow(index);
 				if (!turn && (update._meta?.terminal_exit || update.status || row.kind === 'notice')) { changed(); }
@@ -359,6 +382,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	async function connect(id: AgentId, pendingMessage?: ChatMessage) {
+		const unavailable = host.unavailable?.();
+		if (unavailable) { throw new Error(unavailable); }
 		if (client && !client.closed && authRevision === connectedRevision) { return client; }
 		const revision = authRevision;
 		disconnect();
@@ -699,7 +724,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			void rememberOptions();
 			snapshot();
 			advance = turnResult(await session.prompt(await withSelections(parts, session.supportsEmbeddedContext)));
-			outcome = 'finished';
+			outcome = advance || !(record.team || record.member) ? 'finished' : 'failed';
 		} catch (error) {
 			disconnect();
 			outcome = 'failed';
@@ -719,7 +744,12 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	/** Records how the agent ended a turn. Returns whether the next queued message may follow. */
-	function turnResult(result: { stopReason?: string } | undefined) {
+	function turnResult(result: PromptResult | undefined) {
+		if ((record.team || record.member) && result?.usage) {
+			const { totalTokens, inputTokens, outputTokens } = result.usage;
+			const count = totalTokens ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
+			if (count !== undefined && Number.isSafeInteger(count) && count >= 0) { record.tokens = (record.tokens ?? 0) + count; }
+		}
 		const ended = result?.stopReason === 'end_turn';
 		if (ended) {
 			delete record.recordedModel;
@@ -759,7 +789,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	/** Follows a turn that was running when this session's last window went away. */
-	async function resumeTurn(active: Turn, prompt: Promise<{ stopReason?: string }>) {
+	async function resumeTurn(active: Turn, prompt: Promise<PromptResult>) {
 		let advance = false;
 		let failure: string | undefined;
 		try {
@@ -772,7 +802,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				status = '';
 			}
 		} finally {
-			await closeTurn(active, advance, failure === undefined ? 'finished' : 'failed', failure);
+			await closeTurn(active, advance, failure === undefined && (advance || !(record.team || record.member)) ? 'finished' : 'failed', failure);
 		}
 	}
 
@@ -832,7 +862,18 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		on.request();
 	}
 
-	async function sendQueued(id: string) {
+	/** Use the same steering and handover protocol as a user's queued message. */
+	async function steerTeam(text: string): Promise<boolean> {
+		if (!turn?.prompting || turn.cancelled || !client?.supportsSteering || steering || disposed || configuring ||
+			!allowed(selected) || !vscode.workspace.isTrusted || host.unavailable?.()) { return false; }
+		const item: QueuedMessage = { id: randomUUID(), input: [{ type: 'text', text }], label: text.slice(0, 250) };
+		queue.push(item);
+		const injected = await sendQueued(item.id, true);
+		if (item.uncertain) { throw new Error('Delivery is uncertain. Check the conversation before sending again.'); }
+		return !!injected;
+	}
+
+	async function sendQueued(id: string, teamMessage = false) {
 		const item = queue.find(entry => entry.id === id);
 		if (!item || disposed || steering || configuring || !allowed(selected) || !vscode.workspace.isTrusted) { return; }
 		if (!turn) { await send(item.input, id); return; }
@@ -841,11 +882,16 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const prompt = preparePrompt(item.input);
 		if (!prompt) { return; }
 		steeringId = id;
+		let injected = false;
 		steering = withSelections(prompt.parts, session.supportsEmbeddedContext).then(parts => session.steer(parts)).then(outcome => {
 			if (outcome === 'injected') {
+				injected = true;
 				record.updatedAt = new Date().toISOString();
 				removeQueued(id);
 				messages.push(prompt.pendingMessage);
+			} else if (teamMessage) {
+				// The hub owns delivery on the next turn.
+				removeQueued(id);
 			}
 		}, () => { item.uncertain = true; }).finally(() => {
 			steering = undefined;
@@ -854,6 +900,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		});
 		snapshot();
 		await steering;
+		return injected;
 	}
 
 	function stop() {
@@ -942,7 +989,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	function select() {
 		// The webview may be showing another session.
 		sendFullTranscript = true;
-		if (!client || client.closed || authRevision !== connectedRevision) { void configure(); }
+		if (host.unavailable?.()) { snapshot(); }
+		else if (!client || client.closed || authRevision !== connectedRevision) { void configure(); }
 		else { snapshot(); }
 	}
 	async function retrySetup() {
@@ -950,6 +998,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
+		steerTeam, get activity() { return turn?.activity; },
 		get awaitingInput() { return !!client?.requests.current; },
 		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, setFolder, attach, describeResources, findContext, suspend, park, adopt, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

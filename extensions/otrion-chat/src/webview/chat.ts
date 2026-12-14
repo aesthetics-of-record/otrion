@@ -428,21 +428,23 @@ document.addEventListener('keydown', event => {
 const defaultPlaceholder = input.getAttribute('aria-placeholder')!;
 const composerPlaceholder = document.querySelector<HTMLElement>('.composer-placeholder')!;
 function updateComposer() {
-	input.contentEditable = loaded ? 'plaintext-only' : 'false';
+	const locked = teamBar.locked(tabId);
+	input.contentEditable = loaded && !locked ? 'plaintext-only' : 'false';
 	const hasDraft = !!(attachedImages.length || input.textContent.trim());
 	send.hidden = busy && !hasDraft;
 	send.title = busy ? 'Queue message (Enter)' : 'Send message (Enter)';
 	send.setAttribute('aria-label', busy ? 'Queue message' : 'Send message');
-	input.setAttribute('aria-placeholder', busy ? 'Queue a follow-up…' : defaultPlaceholder);
-	composerPlaceholder.textContent = busy ? 'Queue a follow-up…' : defaultPlaceholder;
+	const hint = locked || (busy ? 'Queue a follow-up…' : defaultPlaceholder);
+	input.setAttribute('aria-placeholder', hint);
+	composerPlaceholder.textContent = hint;
 	composerPlaceholder.hidden = readDraft(input).length > 0;
 	// Messages sent during an option change wait for it in the session.
-	send.disabled = readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
+	send.disabled = !!locked || readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
 	for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data-add]')) {
-		item.disabled = !allowed || !trusted || !loaded || (item.dataset.add === 'image' && readingImages);
+		item.disabled = !!locked || !allowed || !trusted || !loaded || (item.dataset.add === 'image' && readingImages);
 	}
 	stopButton.hidden = !busy;
-	modeButton.disabled = modelButton.disabled = !allowed || !trusted || connectionIssue === 'setup';
+	modeButton.disabled = modelButton.disabled = !!locked || !allowed || !trusted || connectionIssue === 'setup';
 }
 
 /** While the agent waits on the user, the status line says so instead of disappearing. */
@@ -887,6 +889,7 @@ window.addEventListener('message', ({ data }) => {
 		refreshSidebar();
 	} else if (data.type === 'team') {
 		teamBar.update(data.tabId, data.team, tabId);
+		if (data.tabId === tabId) { updateComposer(); }
 	} else if (data.type === 'empty') {
 		element('agent-drop').hidden = true;
 		showPanel();

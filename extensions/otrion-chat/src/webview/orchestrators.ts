@@ -5,7 +5,6 @@ function createOrchestratorPage(host: ReturnType<typeof acquireVsCodeApi>, navig
 	type Orchestrator = import('../orchestration').Orchestrator;
 	type RoleSetup = import('../orchestration').RoleSetup;
 	type Choices = { value: string; name: string }[];
-	type Role = 'conductor' | 'worker' | 'reviewer';
 	interface AgentChoice { id: string; name: string; available: boolean }
 
 	const root = document.getElementById('page-orchestrators')!;
@@ -18,7 +17,16 @@ function createOrchestratorPage(host: ReturnType<typeof acquireVsCodeApi>, navig
 	const name = root.querySelector<HTMLInputElement>('#orchestrator-name')!;
 	const status = root.querySelector<HTMLElement>('#orchestrator-status')!;
 	const save = editor.querySelector<HTMLButtonElement>('button[type=submit]')!;
-	const rows = Array.from(editor.querySelectorAll<HTMLElement>('.role'));
+	const rows = () => Array.from(editor.querySelectorAll<HTMLElement>('.role'));
+	const conductor = editor.querySelector<HTMLElement>('[data-role="conductor"]')!;
+	const reviewer = editor.querySelector<HTMLElement>('[data-role="reviewer"]')!;
+	const profiles = editor.querySelector<HTMLElement>('#worker-profiles')!;
+	const add = editor.querySelector<HTMLButtonElement>('#add-worker')!;
+	const template = editor.querySelector<HTMLTemplateElement>('#worker-template')!;
+	const autoFix = editor.querySelector<HTMLInputElement>('#auto-fix')!;
+	const cycles = editor.querySelector<HTMLSelectElement>('#review-cycles')!;
+	const parallel = editor.querySelector<HTMLSelectElement>('#team-parallel')!;
+	const isolation = editor.querySelector<HTMLSelectElement>('#team-isolation')!;
 
 	let items: Orchestrator[] = [];
 	let agents: AgentChoice[] = [];
@@ -77,29 +85,79 @@ function createOrchestratorPage(host: ReturnType<typeof acquireVsCodeApi>, navig
 	}
 
 	function renderEditor() {
-		for (const row of rows) { renderRow(row); }
-		const busy = rows.some(row => loading.has(field(row, 'agent').value));
-		const failed = rows.map(row => offered.get(field(row, 'agent').value)?.error).find(Boolean);
+		const current = rows();
+		for (const row of current) { renderRow(row); }
+		editor.querySelector<HTMLElement>('#review-options')!.hidden = !field(reviewer, 'agent').value;
+		editor.querySelector<HTMLElement>('#cycle-limit')!.hidden = !autoFix.checked;
+		editor.querySelector<HTMLElement>('#isolation-description')!.textContent = isolation.value === 'isolated'
+			? 'Workers start at HEAD. Dependent tasks also receive local changes, including untracked files outside .gitignore. Apply changes in task details.'
+			: isolation.value === 'auto' ? 'Use Git worktrees for overlapping independent edits. Apply changes from task details.'
+				: 'Workers share your folder. Tasks with overlapping file assignments run in sequence.';
+		const busy = current.some(row => loading.has(field(row, 'agent').value));
+		const failed = current.map(row => offered.get(field(row, 'agent').value)?.error).find(Boolean);
 		status.textContent = busy ? 'Asking the agents for their models and permission modes…' : failed ?? '';
 		status.classList.toggle('error', !busy && !!failed);
 	}
+
+	function initialize(row: HTMLElement, setup?: RoleSetup) {
+		const select = field(row, 'agent');
+		select.replaceChildren(...(row === reviewer ? [option('', 'None')] : []),
+			...agents.filter(agent => agent.available || agent.id === setup?.agent).map(agent => option(agent.id, agent.available ? agent.name : agent.name + ' (not enabled)')));
+		select.value = setup?.agent ?? (row === reviewer ? '' : agents.find(agent => agent.available)?.id ?? '');
+		row.dataset.model = setup?.model ?? '';
+		row.dataset.mode = setup?.mode ?? '';
+		requestOptions(select.value);
+	}
+
+	function numberProfiles() {
+		const workers = Array.from(profiles.querySelectorAll<HTMLElement>('.role'));
+		workers.forEach((row, i) => {
+			const label = 'Worker ' + (i + 1);
+			row.querySelector('strong')!.textContent = label;
+			const remove = row.querySelector('button')!;
+			remove.hidden = workers.length === 1;
+			remove.setAttribute('aria-label', 'Remove ' + label);
+			for (const control of row.querySelectorAll<HTMLElement>('select, input')) {
+				control.setAttribute('aria-label', label + ' ' + (control.dataset.field ?? 'description'));
+			}
+		});
+		add.disabled = workers.length >= 8;
+	}
+
+	function addProfile(setup?: RoleSetup) {
+		const row = template.content.firstElementChild!.cloneNode(true) as HTMLElement;
+		profiles.append(row);
+		initialize(row, setup);
+		row.querySelector('input')!.value = setup?.description ?? '';
+		row.querySelector('button')!.addEventListener('click', () => {
+			row.remove();
+			numberProfiles();
+			renderEditor();
+			add.focus();
+		});
+		return row;
+	}
+
+	add.addEventListener('click', () => {
+		const row = addProfile();
+		numberProfiles();
+		renderEditor();
+		field(row, 'agent').focus();
+	});
 
 	function edit(orchestrator?: Orchestrator) {
 		editing = { id: orchestrator?.id };
 		heading.textContent = orchestrator ? 'Edit Orchestrator' : 'New Orchestrator';
 		name.value = orchestrator?.name ?? '';
-		const first = agents.find(agent => agent.available)?.id ?? '';
-		for (const row of rows) {
-			const role = row.dataset.role as Role;
-			const setup: RoleSetup | undefined = orchestrator ? orchestrator[role] : role === 'reviewer' ? undefined : { agent: first as RoleSetup['agent'] };
-			const select = field(row, 'agent');
-			select.replaceChildren(...(role === 'reviewer' ? [option('', 'None')] : []),
-				...agents.filter(agent => agent.available || agent.id === setup?.agent).map(agent => option(agent.id, agent.available ? agent.name : agent.name + ' (not enabled)')));
-			select.value = setup?.agent ?? '';
-			row.dataset.model = setup?.model ?? '';
-			row.dataset.mode = setup?.mode ?? '';
-			requestOptions(select.value);
-		}
+		initialize(conductor, orchestrator?.conductor);
+		initialize(reviewer, orchestrator?.reviewer);
+		profiles.replaceChildren();
+		for (const worker of orchestrator?.workers ?? [orchestrator?.worker]) { addProfile(worker); }
+		numberProfiles();
+		autoFix.checked = orchestrator?.autoFix ?? false;
+		cycles.value = String(orchestrator?.reviewCycles ?? 2);
+		parallel.value = String(orchestrator?.parallel ?? 4);
+		isolation.value = orchestrator?.isolation ?? 'shared';
 		overview.hidden = true;
 		editor.hidden = false;
 		renderEditor();
@@ -134,7 +192,7 @@ function createOrchestratorPage(host: ReturnType<typeof acquireVsCodeApi>, navig
 			const title = document.createElement('h3');
 			title.textContent = item.name;
 			const roles = document.createElement('p');
-			const parts: [string, RoleSetup | undefined][] = [['Conductor', item.conductor], ['Worker', item.worker], ['Reviewer', item.reviewer]];
+			const parts: [string, RoleSetup | undefined][] = [['Conductor', item.conductor], ...(item.workers ?? [item.worker]).map<[string, RoleSetup]>((profile, index) => ['Worker ' + (index + 1), profile]), ['Reviewer', item.reviewer]];
 			for (const [label, setup] of parts) {
 				if (!setup) { continue; }
 				const part = document.createElement('span');
@@ -164,30 +222,36 @@ function createOrchestratorPage(host: ReturnType<typeof acquireVsCodeApi>, navig
 	create.addEventListener('click', () => edit());
 	root.querySelector('#orchestrator-cancel')!.addEventListener('click', showList);
 	root.querySelector('#orchestrator-reload')!.addEventListener('click', () => {
-		for (const agent of new Set(rows.map(row => field(row, 'agent').value))) { requestOptions(agent, true); }
+		for (const agent of new Set(rows().map(row => field(row, 'agent').value))) { requestOptions(agent, true); }
 		renderEditor();
 	});
-	for (const row of rows) {
-		field(row, 'agent').addEventListener('change', () => {
-			// Models and modes belong to an agent.
+	editor.addEventListener('change', event => {
+		const select = event.target;
+		if (select === autoFix || select === isolation) { renderEditor(); return; }
+		if (!(select instanceof HTMLSelectElement)) { return; }
+		const row = select.closest<HTMLElement>('.role');
+		if (!row) { return; }
+		if (select.dataset.field === 'agent') {
 			row.dataset.model = '';
 			row.dataset.mode = '';
-			requestOptions(field(row, 'agent').value);
+			requestOptions(select.value);
 			renderEditor();
-		});
-		for (const key of ['model', 'mode'] as const) {
-			field(row, key).addEventListener('change', () => { row.dataset[key] = field(row, key).value; });
+		} else if (select.dataset.field) {
+			row.dataset[select.dataset.field] = select.value;
 		}
-	}
+	});
 	editor.addEventListener('submit', event => {
 		event.preventDefault();
 		if (!editing || save.disabled) { return; }
 		const role = (row: HTMLElement) => {
 			const agent = field(row, 'agent').value;
-			return agent ? { agent, model: row.dataset.model || undefined, mode: row.dataset.mode || undefined } : undefined;
+			return agent ? { agent, model: row.dataset.model || undefined, mode: row.dataset.mode || undefined, description: row.querySelector('input')?.value.trim() || undefined } : undefined;
 		};
-		const value: Record<string, unknown> = { id: editing.id, name: name.value };
-		for (const row of rows) { value[row.dataset.role!] = role(row); }
+		const workers = Array.from(profiles.querySelectorAll<HTMLElement>('.role'), role);
+		const value = {
+			id: editing.id, name: name.value, conductor: role(conductor), worker: workers[0], workers, reviewer: role(reviewer),
+			autoFix: !!field(reviewer, 'agent').value && autoFix.checked, reviewCycles: Number(cycles.value), parallel: Number(parallel.value), isolation: isolation.value,
+		};
 		save.disabled = true;
 		host.postMessage({ action: 'saveOrchestrator', value });
 	});

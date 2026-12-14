@@ -18,6 +18,7 @@ import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
 import { describeRoles, memberRoles, orchestratorsKey, readOrchestrators, TeamHub, type Orchestrator } from './orchestration';
 import { TeamServer } from './teamServer';
+import { TeamWorkspace } from './teamWorkspace';
 
 /** A session as kept in workspace state. Its transcript lives in the transcript store. */
 interface StoredRecord extends Omit<SessionRecord, 'messages'> {
@@ -126,7 +127,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const teamRoot = (id: string) => records.get(id)?.member?.parent ?? id;
 	/** A session and the members of its team that work for it. */
 	const teamIds = (id: string) => [id, ...membersOf(id).map(member => member.id)];
-	const isBusy = (id: string) => teamIds(id).some(member => tabs.get(member)?.busy);
+	const isBusy = (id: string) => teamIds(id).some(member => tabs.get(member)?.busy || records.get(member)?.member?.pending);
 	// Members are reached through their conductor's tab.
 	const sideIds = () => [...tabs.keys()].filter(id => !editors.has(id) && !records.get(id)?.member);
 	const isSaved = (id: string) => !drafts.get(id)?.length && !records.get(id)?.queue?.length && !isBusy(id);
@@ -205,7 +206,7 @@ export function activate(context: vscode.ExtensionContext) {
 			return;
 		}
 		const teams = menu === 'new' ? orchestrators().map(team => {
-			const missing = new Set([team.conductor, team.worker, team.reviewer].flatMap(role => role && !available.includes(role.agent) ? [agents[role.agent].name] : []));
+			const missing = new Set([team.conductor, ...team.workers ?? [team.worker], team.reviewer].flatMap(role => role && !available.includes(role.agent) ? [agents[role.agent].name] : []));
 			return { id: 'team:' + team.id, label: team.name, agent: team.conductor.agent, group: 'Orchestrators',
 				detail: missing.size ? 'Needs ' + [...missing].join(', ') : describeRoles(team), unavailable: missing.size > 0 };
 		}) : [];
@@ -320,29 +321,58 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 
 	const publishedTeams = new Map<string, string>();
+	const workspaces = new TeamWorkspace(records, membersOf, id => !!tabs.get(id)?.busy, id => tabs.get(id)?.suspend());
+	// Count overlapping turns once. Time waiting in the task queue is not agent runtime.
+	function updateClock(root: SessionRecord) {
+		const running = teamIds(root.id).some(id => tabs.get(id)?.busy);
+		const clock = root.teamClock ??= { elapsed: 0 };
+		if (running) { clock.started ??= Date.now(); }
+		else if (clock.started !== undefined) {
+			clock.elapsed += Math.max(0, Date.now() - clock.started);
+			delete clock.started;
+		}
+	}
 	/** What the bar above a team's sessions shows: the conductor and its members, with what each is doing. */
 	function teamView(id: string) {
 		const root = records.get(teamRoot(id));
 		if (!root?.team) { return undefined; }
 		const entry = (record: SessionRecord) => {
 			const tab = tabs.get(record.id);
-			const state = tab?.busy ? tab.awaitingInput ? 'input' : 'working' : record.member?.pending ? 'working' : record.member?.state ?? 'idle';
-			return { id: record.id, role: record.member?.role ?? 'conductor', agent: record.agent, state,
-				title: record.member ? sessionName(record) : 'Conductor', detail: agents[record.agent].name };
+			const task = record.member;
+			const state = tab?.busy ? tab.awaitingInput ? 'input' : 'working' : task?.state ?? 'idle';
+			return { id: record.id, role: task?.role ?? 'conductor', agent: record.agent, state,
+				title: task ? sessionName(record) : 'Conductor', detail: agents[record.agent].name,
+				name: task?.name, profile: task?.profile, files: task?.files, dependsOn: task?.dependsOn,
+				activity: tab?.activity, reason: task?.reason || (state === 'failed' ? task?.result?.slice(0, 240) : task?.conflict),
+				attempt: task?.attempt, supersededBy: task?.supersededBy, applied: task?.applied, unavailable: workspaces.unavailable(record),
+				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: !!task?.worktree || (task?.role === 'worker' && !task.isolated && !!task.files?.length),
+				canRetry: !!task?.task && !task.supersededBy && ['failed', 'interrupted', 'stopped'].includes(state),
+				startedAt: task?.startedAt, elapsedMs: task?.elapsedMs, tokens: record.tokens, contextTokens: record.contextTokens };
 		};
-		return { name: root.team.name, members: [entry(root), ...membersOf(root.id).map(entry)] };
+		const members = [entry(root), ...membersOf(root.id).map(entry)];
+		const profiles = (root.team.workers ?? [root.team.worker]).map(role =>
+			[agents[role.agent].name, role.model, role.description].filter(Boolean).join(' · '));
+		const sum = (key: 'tokens' | 'contextTokens') => members.some(row => row[key] !== undefined)
+			? members.reduce((total, row) => total + (row[key] ?? 0), 0) : undefined;
+		return { name: root.team.name, members, profiles, ...root.teamClock, tokens: sum('tokens'), contextTokens: sum('contextTokens') };
 	}
 	function publishTeams() {
 		const shown: [string, vscode.Webview | undefined, string][] = [['', view?.webview, active]];
 		for (const [id, panel] of editors) { shown.push([id, panel.webview, id]); }
 		for (const [key, webview, id] of shown) {
-			const serialized = JSON.stringify([id, id ? teamView(id) : undefined]);
+			const team = id ? teamView(id) : undefined;
+			const serialized = JSON.stringify([id, team]);
 			if (!webview || publishedTeams.get(key) === serialized) { continue; }
 			publishedTeams.set(key, serialized);
-			void webview.postMessage({ type: 'team', tabId: id, team: id ? teamView(id) : undefined });
+			void webview.postMessage({ type: 'team', tabId: id, team });
 		}
 	}
 	function save() {
+		if (resumed) {
+			for (const record of records.values()) {
+				if (record.team && (tabs.has(record.id) || record.teamClock?.started !== undefined)) { updateClock(record); }
+			}
+		}
 		publishSidebar?.();
 		publishTeams();
 		if (!migration) { void context.workspaceState.update(key, { records: [...records.values()].map(stored), tabs: sideIds(), active }); }
@@ -371,13 +401,17 @@ export function activate(context: vscode.ExtensionContext) {
 			mount(record);
 			return record.id;
 		},
-		async prompt(id, text) {
+		async prompt(id, text, shouldStart) {
 			const record = records.get(id);
 			if (!record || !isAgent(record.agent)) { return 'Its session is gone.'; }
 			if (!allowed(record.agent)) { return agents[record.agent].name + ' is not enabled.'; }
 			if (!vscode.workspace.isTrusted) { return 'The workspace is not trusted.'; }
 			await load(record);
+			if (shouldStart && !shouldStart()) { return 'Assignment cancelled.'; }
+			if (record.member) { await workspaces.prepare(record); }
+			if (shouldStart && !shouldStart()) { return 'Assignment cancelled.'; }
 			if (records.get(id) !== record) { return 'Its session is gone.'; }
+			if (record.member && !tabs.has(record.member.parent)) { return 'The team was closed.'; }
 			if (!tabs.has(id)) { mount(record); }
 			const tab = tabs.get(id)!;
 			if (tab.busy) { return 'It is busy.'; }
@@ -385,17 +419,26 @@ export function activate(context: vscode.ExtensionContext) {
 			return undefined;
 		},
 		stop: id => tabs.get(id)?.stop(),
+		steer: async (id, text) => tabs.get(id)?.steerTeam(text) ?? false,
+		needsApply: id => {
+			const task = records.get(id)?.member;
+			return !!task?.worktree && !task.applied;
+		},
 		busy: id => !!tabs.get(id)?.busy,
 		waiting: id => !!tabs.get(id)?.awaitingInput,
 		changed: () => save(),
 	});
-	const teamServer = new TeamServer(join(context.globalStorageUri.fsPath, 'team'), (session, tool, input) => hub.call(session, tool, input));
+	const teamServer = new TeamServer(join(context.globalStorageUri.fsPath, 'team'), async (session, tool, input) => {
+		if (!vscode.workspace.isTrusted || !tabs.has(session)) { throw new Error('This team session is unavailable.'); }
+		return hub.call(session, tool, input);
+	});
 	context.subscriptions.push(teamServer);
 	function mount(record: SessionRecord, running?: { transport: AgentTransport; state: string }) {
 		records.set(record.id, record);
 		const controller = createSession(context, store, record, message => {
 			if (tabs.get(record.id) !== controller) { return; }
 			if (message.type === 'metadata' || message.type === 'state') { refreshUsage(); }
+			if (record.member && message.type === 'transcript') { publishTeams(); }
 			const panel = editors.get(record.id);
 			if (panel) { void panel.webview.postMessage(message); }
 			else if (active === record.id || message.type === 'restoreDraft') { void view?.webview.postMessage(message); }
@@ -411,7 +454,13 @@ export function activate(context: vscode.ExtensionContext) {
 				if (notice === 'finished' && membersOf(record.id).some(member => member.member!.pending)) { return; }
 				notify(record, notice, detail);
 			},
-			tools: async () => record.team ? [await teamServer.tools(record.id, memberRoles(record.team))] : [],
+			unavailable: () => workspaces.unavailable(record),
+			observeEdit: path => hub.observeEdit(record.id, path),
+			tools: async () => {
+				if (!record.team && !record.member) { return []; }
+				if (record.member) { await workspaces.validate(record); }
+				return [await teamServer.tools(record.id, record.team ? memberRoles(record.team) : [])];
+			},
 			turnEnded: end => hub.turnEnded(record.id, end),
 		});
 		tabs.set(record.id, controller);
@@ -442,11 +491,20 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 	}
 	let resumed = false;
-	const resuming = resumeParked().catch(error => console.error('Could not resume background sessions', error)).then(() => {
+	const resuming = resumeParked().catch(error => console.error('Could not resume background sessions', error)).then(async () => {
 		resumed = true;
 		// A member whose agent did not survive the last window stopped in the middle of its task.
 		for (const record of records.values()) {
-			if (record.member?.pending && !tabs.get(record.id)?.busy) { hub.interrupt(record.id); }
+			if (record.member?.state === 'working' && !tabs.get(record.id)?.busy) { hub.interrupt(record.id); }
+		}
+		for (const record of records.values()) {
+			if (!record.team) { continue; }
+			if (!isBusy(record.id) && record.teamClock) { delete record.teamClock.started; }
+			if (vscode.workspace.isTrusted && (tabs.has(record.id) || savedTabs.includes(record.id)) &&
+				membersOf(record.id).some(other => other.member?.state === 'queued' || other.member?.pending)) {
+				if (!tabs.has(record.id)) { await load(record); if (!tabs.has(record.id)) { mount(record); } }
+				hub.resume(record.id);
+			}
 		}
 		if (!active && saved && tabs.has(saved.active) && !editors.has(saved.active)) { open(saved.active); }
 		else if (tabs.size) { save(); }
@@ -497,9 +555,10 @@ export function activate(context: vscode.ExtensionContext) {
 		mount(record);
 		open(record.id);
 	}
-	function addTeam({ name, conductor, worker, reviewer }: Orchestrator) {
+	function addTeam({ id: _id, ...team }: Orchestrator) {
+		const { conductor } = team;
 		const record: SessionRecord = { id: randomUUID(), agent: conductor.agent, pendingFirstPrompt: true, messages: [],
-			team: { name, conductor, worker, reviewer }, setup: { model: conductor.model, mode: conductor.mode } };
+			team, setup: { model: conductor.model, mode: conductor.mode } };
 		mount(record);
 		open(record.id);
 	}
@@ -544,6 +603,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const shown = teamRoot(active);
 		for (const target of targets) {
 			// A team closes with its conductor.
+			if (records.get(target)?.team) { hub.stopTeam(target); }
 			for (const member of membersOf(target)) { closeMember(member.id); }
 			disposeSession(target);
 			void view?.webview.postMessage({ type: 'forgetDraft', tabId: target });
@@ -603,7 +663,7 @@ export function activate(context: vscode.ExtensionContext) {
 			if (!editorId && message.type === 'newSession') {
 				const team = orchestrators().find(entry => 'team:' + entry.id === message.id);
 				if (isAgent(message.id)) { add(message.id); }
-				else if (team && [team.conductor, team.worker, team.reviewer].every(role => !role || allowed(role.agent)) && vscode.workspace.isTrusted) { addTeam(team); }
+				else if (team && [team.conductor, ...team.workers ?? [team.worker], team.reviewer].every(role => !role || allowed(role.agent)) && vscode.workspace.isTrusted) { addTeam(team); }
 				else if (team) { void vscode.commands.executeCommand('otrion.settings.open', 'agents'); }
 				return;
 			}
@@ -617,6 +677,22 @@ export function activate(context: vscode.ExtensionContext) {
 			}
 			if (message.type === 'stopTeam') {
 				if (records.get(teamRoot(current))?.team) { hub.stopTeam(teamRoot(current)); }
+				return;
+			}
+			if (message.type === 'teamAction') {
+				const target = records.get(message.id);
+				if (!vscode.workspace.isTrusted || !target?.member || target.member.parent !== teamRoot(current)) { return; }
+				const root = target.member.parent;
+				const run = async () => {
+					if (message.action === 'stop') { hub.stopMember(target.id); }
+					else if (message.action === 'retry' || message.action === 'reassign') {
+						await hub.retry(target.id, message.action === 'reassign' ? message.profile : undefined);
+					} else {
+						await workspaces.action(target, message.action);
+						if (tabs.has(root) && (message.action === 'apply' || message.action === 'discard')) { hub.resume(root); }
+					}
+				};
+				void run().catch(error => vscode.window.showErrorMessage(error.message)).finally(save);
 				return;
 			}
 			if (!editorId && message.type === 'chooseAgent') { void requestMenu('new', !active); return; }
@@ -666,6 +742,16 @@ export function activate(context: vscode.ExtensionContext) {
 					break;
 				case 'sessionActions': {
 					const record = records.get(current)!;
+					if (message.item?.action === 'delete' && (record.team || record.member)) {
+						const owner = teamRoot(current);
+						const reason = record.member ? 'Team tasks stay with their conductor. Delete the team session to remove them.'
+							: isBusy(owner) ? 'Stop the team before deleting this session.'
+							: membersOf(owner).some(other => other.member?.worktree) ? 'Review and discard the remaining worktrees before deleting this team.' : undefined;
+						if (reason) {
+							void webview.postMessage({ type: 'sessionActionResult', tabId: current, request: message.request, error: reason });
+							break;
+						}
+					}
 					void tab.manage(message.request, message.item, () => isSaved(current), change => {
 						if (tabs.get(current) !== tab) { return; }
 						const key = record.agent + '/' + record.remoteId;
@@ -767,7 +853,14 @@ export function activate(context: vscode.ExtensionContext) {
 					break;
 				case 'sendQueued': void tab.sendQueued(message.id); break;
 				case 'discardQueued': tab.discardQueued(message.id); break;
-				case 'send': void tab.send(message.parts); break;
+				case 'send': {
+					const reason = workspaces.unavailable(records.get(current)!);
+					if (reason) {
+						void webview.postMessage({ type: 'restoreDraft', tabId: current, parts: message.parts });
+						void vscode.window.showWarningMessage(reason);
+					} else { void tab.send(message.parts); }
+					break;
+				}
 				case 'stop': tab.stop(); break;
 			}
 		});
@@ -867,6 +960,7 @@ export function activate(context: vscode.ExtensionContext) {
 				editors.delete(id);
 				publishedTeams.delete(id);
 				const shown = teamRoot(active) === id;
+				if (record.team) { hub.stopTeam(id); }
 				for (const member of membersOf(id)) { closeMember(member.id); }
 				disposeSession(id, true);
 				if (shown) { showRemaining(); } else { save(); }

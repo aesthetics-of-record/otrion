@@ -479,7 +479,7 @@ ${agentIcons.join('\n')}</style>
 			<div id="page-orchestrators" ${currentPage === 'orchestrators' ? '' : 'hidden'}>
 				<div id="orchestrator-overview">
 					<h1>Orchestrators</h1>
-					<p class="page-intro">An orchestrator is a team of agents that share one session. The conductor plans the work and hands it out, workers carry it out, and a reviewer checks the result. To use one, choose it under <strong>New Session</strong> in chat.</p>
+					<p class="page-intro">Choose a team under <strong>New Session</strong> in chat. Its conductor assigns tasks to workers and brings their results back to you.</p>
 					<div id="orchestrator-list" class="catalog" hidden></div>
 					<div class="orchestrator-actions"><button class="primary" type="button" id="orchestrator-new" disabled>New Orchestrator</button><p id="orchestrator-hint" hidden></p></div>
 				</div>
@@ -493,19 +493,38 @@ ${agentIcons.join('\n')}</style>
 						<label><span>Model</span><select data-field="model" aria-label="Conductor model"></select></label>
 						<label><span>Permission</span><select data-field="mode" aria-label="Conductor permission mode"></select></label>
 					</div>
-					<div class="role" data-role="worker">
-						<div class="role-name"><strong>Worker</strong><small>Carries out the tasks. Several can work at once.</small></div>
+					<div class="profiles-header"><div class="role-name"><strong>Worker profiles</strong><small>The conductor chooses a profile for each task. Profiles can run more than once.</small></div>
+						<button type="button" class="primary" id="add-worker">Add profile</button></div>
+					<div id="worker-profiles"></div>
+					<template id="worker-template"><div class="role" data-role="worker">
+						<div class="role-name"><strong></strong><button class="auth-action" type="button">Remove</button></div>
 						<label><span>Agent</span><select data-field="agent" aria-label="Worker agent"></select></label>
 						<label><span>Model</span><select data-field="model" aria-label="Worker model"></select></label>
 						<label><span>Permission</span><select data-field="mode" aria-label="Worker permission mode"></select></label>
-					</div>
+						<label class="role-description"><span>When to use this profile</span><input type="text" maxlength="240" placeholder="Optional, e.g. API design and integration tests"></label>
+					</div></template>
 					<div class="role" data-role="reviewer">
-						<div class="role-name"><strong>Reviewer</strong><small>Checks finished work when the conductor asks. Optional.</small></div>
+						<div class="role-name"><strong>Reviewer</strong><small>Checks completed work. Optional.</small></div>
 						<label><span>Agent</span><select data-field="agent" aria-label="Reviewer agent"></select></label>
 						<label><span>Model</span><select data-field="model" aria-label="Reviewer model"></select></label>
 						<label><span>Permission</span><select data-field="mode" aria-label="Reviewer permission mode"></select></label>
 					</div>
-					<p class="role-note">Default starts a role the way your own chats with that agent start. The permission mode decides what a role may do without asking you.</p>
+					<div id="review-options" hidden>
+						<label class="preference"><span class="preference-text"><strong>Fix review findings automatically</strong><small>Ask workers to address issues and have the reviewer check again.</small></span>
+							<input role="switch" type="checkbox" id="auto-fix"></label>
+						<label class="preference" id="cycle-limit" hidden><span class="preference-text">Maximum repair attempts</span>
+							<select id="review-cycles"><option>1</option><option>2</option><option>3</option></select></label>
+					</div>
+					<p class="role-note">Default uses the agent’s usual chat settings. Permission controls which actions need your approval.</p>
+					</div>
+					<h2>Execution</h2>
+					<div class="catalog orchestrator-form">
+						<label class="preference"><span class="preference-text"><strong>Parallel tasks</strong><small>Additional tasks wait for a free slot.</small></span>
+							<select id="team-parallel"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></label>
+						<label class="preference"><span class="preference-text"><strong>Workspace</strong><small id="isolation-description"></small></span>
+							<select id="team-isolation"><option value="shared">Shared folder</option><option value="auto">Automatic</option><option value="isolated">Git worktrees</option></select></label>
+					</div>
+					<div class="orchestrator-footer">
 					<div class="gallery-actions"><button class="primary" type="submit">Save</button><button type="button" id="orchestrator-cancel">Cancel</button>
 						<button type="button" id="orchestrator-reload" class="auth-action">Reload Options</button></div>
 					</div>
