@@ -10,7 +10,7 @@ import { ServicesAccessor } from '../../../../platform/instantiation/common/inst
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { EditorExtensions, IEditorFactoryRegistry, IEditorSerializer } from '../../../common/editor.js';
-import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IEditorService, MODAL_GROUP } from '../../../services/editor/common/editorService.js';
 import { decodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { ImageCarouselEditor, ImageCarouselMarkingUpContext } from './imageCarouselEditor.js';
@@ -114,13 +114,16 @@ function isSingleImageArgs(args: unknown): args is IOpenCarouselSingleImageArgs 
 
 /** Serialized image attachments from an extension-host chat. */
 function attachmentCollection(args: unknown): IOpenCarouselCollectionArgs | undefined {
-	if (!args || typeof args !== 'object' || !('attachments' in args) || !Array.isArray(args.attachments)
-		|| !('startIndex' in args) || typeof args.startIndex !== 'number' || !Number.isInteger(args.startIndex)
-		|| args.startIndex < 0 || args.startIndex >= args.attachments.length) {
+	if (!args || typeof args !== 'object') {
+		return undefined;
+	}
+	const { attachments, startIndex }: { attachments?: unknown; startIndex?: unknown } = args;
+	if (!Array.isArray(attachments) || typeof startIndex !== 'number' || !Number.isInteger(startIndex)
+		|| startIndex < 0 || startIndex >= attachments.length) {
 		return undefined;
 	}
 	const images: ICarouselImage[] = [];
-	for (const item of args.attachments) {
+	for (const item of attachments) {
 		if (typeof item?.label !== 'string' || typeof item.image !== 'string') { return undefined; }
 		const header = /^data:(image\/(?:png|jpeg|webp|gif));base64,/.exec(item.image);
 		if (!header) { return undefined; }
@@ -128,7 +131,7 @@ function attachmentCollection(args: unknown): IOpenCarouselCollectionArgs | unde
 	}
 	return {
 		collection: { id: generateUuid(), title: localize('attachedImages', "Attached Images"), attachmentLayout: true, sections: [{ title: '', images }] },
-		startIndex: args.startIndex,
+		startIndex,
 	};
 }
 
@@ -174,7 +177,7 @@ class OpenImageInCarouselAction extends Action2 {
 		}
 
 		const input = new ImageCarouselEditorInput(collection, startIndex);
-		await editorService.openEditor(input, { pinned: true });
+		await editorService.openEditor(input, { pinned: true }, MODAL_GROUP);
 	}
 }
 
@@ -358,7 +361,7 @@ class OpenImagesInCarouselFromExplorerAction extends Action2 {
 		};
 
 		const input = new ImageCarouselEditorInput(collection, startIndex);
-		await editorService.openEditor(input, { pinned: true });
+		await editorService.openEditor(input, { pinned: true }, MODAL_GROUP);
 	}
 }
 

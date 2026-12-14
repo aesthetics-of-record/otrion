@@ -30,6 +30,7 @@ const catalog = [
 				title: { type: 'string', description: 'A few words that name the task, shown to the user.' },
 				task: { type: 'string', description: 'The complete instructions: the goal, the files or area, constraints, and what to report back.' },
 				profile: { type: 'integer', minimum: 1, maximum: 8, description: 'Worker profile number from the team brief. Defaults to 1.' },
+				reasoning: { type: 'string', description: 'Reasoning level for this task. Use a value listed for the chosen worker profile or reviewer in the team brief.' },
 				files: { type: 'array', items: { type: 'string' }, maxItems: 100, description: 'Declare workspace-relative paths or globs the worker will edit. Pass [] for read-only work. Omitting files claims the whole workspace, so the worker runs alone or in isolation.' },
 				report: { type: 'string', enum: ['batch', 'each'], default: 'batch', description: 'By default, receive results together once all tasks delegated this turn settle. Choose each to receive this result as soon as the task settles if you need it before the rest finish.' },
 				dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier member names that must complete first.' },

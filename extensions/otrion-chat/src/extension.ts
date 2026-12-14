@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { agents, agentLocation, AgentStore, allowed, isAgent, type AgentId } from './agents';
 import { agentIds, retiredAgents } from './agentCatalog';
+import { knownReasoningLevels } from './agentOptions';
 import { SessionHistory } from './history';
 import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
@@ -456,6 +457,7 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 	const orchestrators = () => readOrchestrators(context.globalState.get(orchestratorsKey));
 	const hub = new TeamHub({
+		reasoningLevels: () => knownReasoningLevels(context),
 		team: id => records.get(id)?.team,
 		member: id => records.get(id)?.member,
 		members: id => membersOf(id).map(record => ({ id: record.id, title: sessionName(record), member: record.member! })),
@@ -463,7 +465,7 @@ export function activate(context: vscode.ExtensionContext) {
 		changes: (id, includeDiff) => workspaces.changes(id, includeDiff),
 		add(conductor, member, setup, name) {
 			const record: SessionRecord = { id: randomUUID(), agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: name,
-				setup: { model: setup.model, mode: setup.mode }, cwd: records.get(conductor)?.cwd };
+				setup: { model: setup.model, mode: setup.mode, reasoning: member.reasoning }, cwd: records.get(conductor)?.cwd };
 			mount(record);
 			return record.id;
 		},

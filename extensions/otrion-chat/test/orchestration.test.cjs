@@ -10,6 +10,7 @@ const { test } = require('node:test');
 
 const extension = path.resolve(process.env.OTRION_CHAT_TEST_EXTENSION ?? path.join(__dirname, '..'));
 const { agents } = require(path.join(extension, 'out', 'agentCatalog.js'));
+const { knownReasoningLevels, rememberAgentOptions } = require(path.join(extension, 'out', 'agentOptions.js'));
 const { TeamHub, readOrchestrators, plainPrompt, workspaceBrief, conductorBrief, reportState, memberFiles, inlineBrief } = require(path.join(extension, 'out', 'orchestration.js'));
 const { TeamServer } = require(path.join(extension, 'out', 'teamServer.js'));
 
@@ -29,10 +30,11 @@ function reportClock(t) {
 }
 
 /** A window with one conductor. Sessions are busy from a prompt until the test ends their turn. */
-function team(setup = {}) {
+function team(setup = {}, levels = {}) {
 	const conductor = { team: { name: 'Feature team', conductor: { agent: 'claude' }, worker: { agent: 'codex' }, reviewer: { agent: 'claude' }, ...setup }, busy: false, prompts: [], sent: [] };
 	const sessions = new Map([['conductor', conductor]]);
 	const hub = new TeamHub({
+		reasoningLevels: () => levels,
 		team: id => sessions.get(id)?.team,
 		member: id => sessions.get(id)?.member,
 		members: id => [...sessions].flatMap(([key, session]) => session.member?.parent === id ? [{ id: key, title: session.title, member: session.member }] : []),
@@ -69,6 +71,80 @@ function team(setup = {}) {
 	const call = (tool, input = {}) => hub.call('conductor', tool, input).catch(error => 'Error: ' + error.message);
 	return { hub, sessions, conductor, end, call };
 }
+
+test('Older agent options need no migration and reasoning choices alone are remembered until withdrawn', async () => {
+	const updates = [];
+	const stored = new Map([['agentOptions.v1.codex', { model: [{ value: 'pro', name: 'Pro' }] }]]);
+	const context = { globalState: { get: key => stored.get(key), update: async (key, value) => {
+		stored.set(key, value);
+		updates.push(value);
+	} } };
+	const before = knownReasoningLevels(context).codex;
+	const choices = [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }];
+	const option = { id: 'effort', kind: 'reasoning', current: 'low', choices };
+	await rememberAgentOptions(context, 'codex', [option]);
+	const offered = knownReasoningLevels(context).codex;
+	await rememberAgentOptions(context, 'codex', [{ ...option, current: 'high' }]);
+	await rememberAgentOptions(context, 'codex', []);
+	assert.deepStrictEqual({ before, offered, updates }, {
+		before: undefined, offered: ['low', 'high'], updates: [{ model: undefined, mode: undefined, reasoning: choices }, undefined],
+	});
+});
+
+test('Conductor instructions list known reasoning values for each profile and reviewer', () => {
+	const workers = [{ agent: 'codex', model: 'pro', description: 'Build' }, { agent: 'grok', description: 'Research' }, { agent: 'antigravity', description: 'Document' }];
+	const { hub } = team({ workers }, { codex: ['low', 'high'], grok: ['medium'], claude: ['max'] });
+	const brief = hub.instructions('conductor');
+	assert.deepStrictEqual(brief.split('\n').filter(line => /^- (Worker profile|reviewer|Pass `reasoning`)/.test(line)), [
+		'- Worker profile 1 (Codex, pro, reasoning levels: low, high): Build',
+		'- Worker profile 2 (Grok Build, reasoning levels: medium): Research',
+		'- Worker profile 3 (Antigravity): Document',
+		'- reviewer (Claude Code, reasoning levels: max), read-only: Check finished work and report problems.',
+		'- Pass `reasoning` to `delegate` per task (higher for hard work, lower for simple work), or omit it to keep the agent\'s default.',
+	]);
+});
+
+test('Delegation checks the chosen agent before assigning a number and keeps reasoning local to the task', async () => {
+	const workers = [{ agent: 'grok' }, { agent: 'codex' }];
+	const { call, sessions } = team({ workers }, { codex: ['low', 'high'], claude: ['max'] });
+	const worker = await call('delegate', { task: 'Invalid', profile: 2, reasoning: 'max' });
+	const nonString = await call('delegate', { task: 'Invalid', profile: 2, reasoning: 1 });
+	const reviewer = await call('delegate', { task: 'Invalid', role: 'reviewer', reasoning: 'high' });
+	const invalidType = await call('delegate', { task: 'Invalid', reasoning: 1 });
+	await call('delegate', { task: 'Build', profile: 2, reasoning: 'high' });
+	await call('delegate', { task: 'Document', profile: 2 });
+	await call('delegate', { task: 'Research', reasoning: 'unknown' });
+	await call('delegate', { task: 'Review', role: 'reviewer', reasoning: 'max' });
+	const members = [...sessions.values()].filter(session => session.member).map(({ member, agent }) => [member.name, agent, member.reasoning]);
+	assert.deepStrictEqual({ worker, nonString, reviewer, invalidType, members }, {
+		worker: 'Error: Invalid reasoning level for worker profile 2. Valid values: low, high.',
+		nonString: 'Error: Invalid reasoning level for worker profile 2. Valid values: low, high.',
+		reviewer: 'Error: Invalid reasoning level for reviewer. Valid values: max.',
+		invalidType: 'Error: The reasoning level must be a string.',
+		members: [['worker-1', 'codex', 'high'], ['worker-2', 'codex', undefined], ['worker-3', 'grok', 'unknown'], ['reviewer-1', 'claude', 'max']],
+	});
+});
+
+test('Retry keeps reasoning unless a replacement profile is known to lack the level', async t => {
+	const workers = [{ agent: 'codex' }, { agent: 'grok' }, { agent: 'antigravity' }, { agent: 'claude' }];
+	const levels = { codex: ['high'], antigravity: ['low', 'high'], claude: ['low'] };
+	const { call, sessions, end, hub } = team({ workers }, levels);
+	t.after(() => hub.dispose());
+	await call('delegate', { task: 'Build', reasoning: 'high' });
+	// A later connection can change the cache. Retry on the original profile still uses the task's choice.
+	levels.codex = ['low'];
+	await end('worker-1', { finished: false });
+	await call('retry', { member: 'worker-1' });
+	await end('worker-2', { cancelled: true });
+	await call('retry', { member: 'worker-2', profile: 2 });
+	await end('worker-3', { finished: false });
+	await call('retry', { member: 'worker-3', profile: 3 });
+	await end('worker-4', { finished: false });
+	await call('retry', { member: 'worker-4', profile: 4 });
+	assert.deepStrictEqual([...sessions.values()].filter(session => session.member).map(({ agent, member }) => [agent, member.reasoning]), [
+		['codex', 'high'], ['codex', 'high'], ['grok', 'high'], ['antigravity', 'high'], ['claude', undefined],
+	]);
+});
 
 test('Team prompts fold the current workspace and repeat full conductor guidance only on first use or change', () => {
 	const conductor = {};
@@ -876,7 +952,7 @@ test('The tools of a conductor reach the window that holds its session, also aft
 	try {
 		const started = await program.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
 		const listed = await program.request('tools/list', {});
-		const delegated = await program.request('tools/call', { name: 'delegate', arguments: { role: 'worker', title: 'A', task: 'Do A.' } });
+		const delegated = await program.request('tools/call', { name: 'delegate', arguments: { role: 'worker', title: 'A', task: 'Do A.', reasoning: 'low' } });
 		const refused = await program.request('tools/call', { name: 'stop', arguments: { member: 'worker-1' } });
 		// The window reloads: another server takes over the session and its address file.
 		first.dispose();
@@ -888,16 +964,18 @@ test('The tools of a conductor reach the window that holds its session, also aft
 		assert.deepStrictEqual({
 			server: [started.protocolVersion, started.serverInfo.name, started.capabilities], tools: listed.tools.map(tool => tool.name),
 			roles: listed.tools[0].inputSchema.properties.role.enum, delegated, refused, afterReload, unknown: unknown.code, calls,
+			reasoning: listed.tools.filter(tool => tool.inputSchema.properties.reasoning).map(tool => [tool.name, tool.inputSchema.properties.reasoning.type, tool.inputSchema.required]),
 			command: [tools.name, path.basename(tools.args[0]), tools.env],
 		}, {
 			server: ['2025-06-18', 'otrion-team', { tools: {} }], tools: ['delegate', 'message', 'status', 'stop', 'retry', 'changes'],
 			roles: ['worker', 'reviewer'],
+			reasoning: [['delegate', 'string', ['role', 'title', 'task']]],
 			delegated: { content: [{ type: 'text', text: 'first ran delegate' }], isError: false },
 			refused: { content: [{ type: 'text', text: 'Nobody is working.' }], isError: true },
 			afterReload: { content: [{ type: 'text', text: 'second ran status' }], isError: false },
 			unknown: -32601,
 			calls: [
-				['first', 'session-1', 'delegate', { role: 'worker', title: 'A', task: 'Do A.' }],
+				['first', 'session-1', 'delegate', { role: 'worker', title: 'A', task: 'Do A.', reasoning: 'low' }],
 				['first', 'session-1', 'stop', { member: 'worker-1' }],
 				['second', 'session-1', 'status', {}],
 			],
