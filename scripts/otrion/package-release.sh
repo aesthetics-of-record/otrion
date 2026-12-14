@@ -59,6 +59,7 @@ case "$platform" in
   win32)
     verify_product "$app/resources/app/product.json"
     pnpm run gulp "vscode-win32-$arch-inno-updater"
+    bash scripts/otrion/build-inno-updater.sh "$app/tools/inno_updater.exe"
     pnpm run gulp "vscode-win32-$arch-user-setup"
     cp ".build/win32-$arch/user-setup/VSCodeSetup.exe" "$out/Otrion-$version-windows-$arch-setup.exe"
     ;;

@@ -27,7 +27,7 @@ configurationRegistry.registerConfiguration({
 				localize('none', "Disable updates."),
 				localize('manual', "Disable automatic background update checks. Updates will be available if you manually check for updates."),
 				localize('start', "Check for updates only on startup. Disable automatic background update checks."),
-				localize('default', "Enable automatic update checks. Code will check for updates automatically and periodically.")
+				localize('default', "Enable automatic update checks. This application will check for updates automatically and periodically.")
 			],
 			policy: {
 				name: 'UpdateMode',
@@ -50,7 +50,7 @@ configurationRegistry.registerConfiguration({
 						},
 						{
 							key: 'default',
-							value: localize('default', "Enable automatic update checks. Code will check for updates automatically and periodically."),
+							value: localize('default', "Enable automatic update checks. This application will check for updates automatically and periodically."),
 						}
 					]
 				},
@@ -131,7 +131,7 @@ configurationRegistry.registerConfiguration({
 			default: true,
 			experiment: { mode: 'auto' },
 			scope: ConfigurationScope.APPLICATION,
-			description: localize('showOutdatedBuildReminder', "Show a reminder to update once this version of VS Code is two months old. The reminder is shown at most once a month."),
+			description: localize('showOutdatedBuildReminder', "Show a reminder to update once this version is two months old. The reminder is shown at most once a month."),
 			included: !isWeb
 		},
 		'update.titleBar': {
