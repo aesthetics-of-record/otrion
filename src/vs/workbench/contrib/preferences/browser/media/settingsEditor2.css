@@ -94,6 +94,13 @@
 
 .settings-editor > .settings-header > .settings-header-controls .settings-target-container {
 	flex: auto;
+	display: flex;
+	flex-wrap: wrap;
+	min-width: 0;
+}
+
+.settings-editor > .settings-header > .settings-header-controls .settings-target-container > .settings-tabs-widget {
+	min-width: 0;
 }
 
 .settings-editor > .settings-header > .settings-header-controls .settings-tabs-widget .action-label {

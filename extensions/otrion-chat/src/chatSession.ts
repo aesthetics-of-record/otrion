@@ -10,7 +10,7 @@ import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agen
 import { readSessionOptions, type SessionOption } from './sessionOptions';
 import { conductorBrief, inlineBrief, plainPrompt, workspaceBrief, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
 import { gitState } from './gitState';
-import { rememberAgentOptions } from './agentOptions';
+import { knownReasoningLevels, rememberAgentOptions } from './agentOptions';
 import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
 import { installedTools } from './agentPlugins';
@@ -103,8 +103,8 @@ export interface SessionRecord {
 	tokens?: number;
 	contextTokens?: number;
 	teamClock?: { elapsed: number; started?: number };
-	/** The model and mode a team role was set up with. A new session starts with them. */
-	setup?: { model?: string; mode?: string };
+	/** Initial team options, including the reasoning level chosen for this task. */
+	setup?: { model?: string; mode?: string; reasoning?: string };
 }
 
 /** Local folders of the VS Code workspace, in workspace order. A session works in one of them. */
@@ -431,7 +431,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				// Switching models can change the available reasoning and fast-mode choices.
 				const option = options.find(item => item.kind === kind);
 				if (!option) { continue; }
-				const role = isNew && (kind === 'mode' || kind === 'model') ? record.setup?.[kind] : undefined;
+				const role = isNew && kind !== 'fast' ? record.setup?.[kind] : undefined;
 				const candidates = previousId && kind === 'model' ? [record.pendingModel, record.recordedModel, preferences[option.id]] : [role, preferences[option.id]];
 				candidates.push(loadedOptions.find(item => item.id === option.id)?.current);
 				const saved = candidates.find(value => supports(option, value));
@@ -718,7 +718,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const id = selected;
 		// Restored deliveries already carry the report's own folded conductor reminder.
 		const brief = record.team && !record.team.briefed && !pendingMessage.text.startsWith('<otrion-team-report>')
-			? inlineBrief(id, conductorBrief(record.team)) : undefined;
+			? inlineBrief(id, conductorBrief(record.team, knownReasoningLevels(context))) : undefined;
 		if (brief) {
 			parts.push({ type: 'text', text: brief });
 			pendingMessage.text += brief;

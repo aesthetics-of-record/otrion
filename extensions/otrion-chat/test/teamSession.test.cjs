@@ -18,7 +18,7 @@ async function until(condition, message, timeout = 15000) {
 	assert.fail('Timed out waiting for ' + message);
 }
 
-// An agent that conducts when it is given team tools, and otherwise does what it is told in the mode it was put in.
+// Only the pro model offers high reasoning, so the model must be selected first.
 const agent = `
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
@@ -28,6 +28,16 @@ let tools;
 let instructions;
 let resume;
 let mode = 'ask';
+let model = 'basic';
+let effort = 'medium';
+function configOptions() {
+	const levels = [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }];
+	if (model === 'pro') { levels.push({ value: 'high', name: 'High' }); }
+	return [
+		{ id: 'model', category: 'model', type: 'select', currentValue: model, options: [{ value: 'basic', name: 'Basic' }, { value: 'pro', name: 'Pro' }] },
+		{ id: 'effort', category: 'thought_level', type: 'select', currentValue: effort, options: levels },
+	];
+}
 function start(server) {
 	const child = spawn(server.command, server.args, { env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) }, stdio: ['pipe', 'pipe', 'inherit'] });
 	const waiting = new Map();
@@ -57,10 +67,14 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 			if (names.includes('delegate')) { tools = request; }
 			else if (names.sort().join() !== 'message,status') { throw new Error('Unexpected teammate tools'); }
 		}
-		send({ id, result: { sessionId: 's1', modes: { currentModeId: mode, availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'read', name: 'Read Only' }] } } });
+		send({ id, result: { sessionId: 's1', configOptions: configOptions(), modes: { currentModeId: mode, availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'auto', name: 'Auto' }, { id: 'read', name: 'Read Only' }] } } });
 	} else if (method === 'session/set_mode') {
 		mode = params.modeId;
 		send({ id, result: {} });
+	} else if (method === 'session/set_config_option') {
+		if (params.configId === 'model') { model = params.value; }
+		if (params.configId === 'effort') { effort = params.value; }
+		send({ id, result: { configOptions: configOptions() } });
 	} else if (method === '_session/steering') {
 		send({ id, result: { outcome: 'injected' } });
 		resume();
@@ -72,14 +86,14 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 		} else if (!tools) {
 			const name = instructions.match(/(?:worker|reviewer)-[0-9]+/)?.[0];
 			const profile = name.startsWith('worker-') ? 'API specialist' : 'Check accessibility';
-			say(instructions.includes(profile) ? name + ' did "' + text.split('\\n')[0] + '" in ' + mode + ' mode.' : 'Missing profile');
+			say(instructions.includes(profile) ? name + ' did "' + text.split('\\n')[0] + '" in ' + mode + ' mode with ' + effort + ' reasoning.' : 'Missing profile');
 		} else if (text.startsWith('Who are you?')) {
 			say(text.includes('role="conductor"') ? 'Inline brief' : 'No inline brief');
 		} else if (text.startsWith('Ship part A')) {
 			const call = input => tools('tools/call', { name: 'delegate', arguments: input });
-			const first = await call({ role: 'worker', title: 'Build A', task: 'Build part A.', files: ['part-a.ts'] });
-			const second = await call({ role: 'reviewer', title: 'Review A', task: 'Review part A.' });
-			const briefed = instructions.includes('Feature team') && instructions.includes('API specialist') && !text.includes('role="conductor"');
+			const first = await call({ role: 'worker', title: 'Build A', task: 'Build part A.', files: ['part-a.ts'], reasoning: 'high' });
+			const second = await call({ role: 'reviewer', title: 'Review A', task: 'Review part A.', reasoning: 'high' });
+			const briefed = instructions.includes('Feature team') && instructions.includes('Worker profile 1 (Codex, pro, reasoning levels: low, high): API specialist') && !text.includes('role="conductor"');
 			say(!briefed ? 'Unexpected brief' : first.isError || second.isError ? 'Could not delegate' : 'Delegated.');
 		} else {
 			say('Heard from ' + text.match(/^### .*$/gm).join(' and '));
@@ -89,7 +103,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 	}
 });`;
 
-test('A conductor hands tasks to members that run with their own agent and mode, and hears back from them', { timeout: 30000 }, async () => {
+test('Members apply per-task reasoning after the model and fall back without changing chat preferences', { timeout: 30000 }, async () => {
 	const storage = await fs.mkdtemp(path.join(os.tmpdir(), 'otrion-team-session-test-'));
 	globalThis.__otrionTestVscode = {
 		env: {},
@@ -103,12 +117,18 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 			: next(url, context),
 	});
 	const { createSession } = require(path.join(extension, 'out', 'chatSession.js'));
+	const { knownReasoningLevels } = require(path.join(extension, 'out', 'agentOptions.js'));
 	const { spawnAgent } = require(path.join(extension, 'out', 'agentTransport.js'));
 	const { gitEnvironment } = require(path.join(extension, 'out', 'gitState.js'));
 	const { TeamHub, memberRoles, plainPrompt } = require(path.join(extension, 'out', 'orchestration.js'));
 	const { TeamServer } = require(path.join(extension, 'out', 'teamServer.js'));
 	const { TeamWorkspace } = require(path.join(extension, 'out', 'teamWorkspace.js'));
-	const remembered = new Map();
+	// The reviewer has no cached choices and its default model cannot apply the requested high level.
+	const remembered = new Map([
+		['agentOptions.v1.codex', { reasoning: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }],
+		['sessionOptions.v1.codex', { effort: 'low' }],
+		['sessionOptions.v1.grok', { effort: 'low' }],
+	]);
 	const context = { extension: { packageJSON: { version: '0.1.0' } }, globalState: { get: (key, fallback) => remembered.get(key) ?? fallback, update: async (key, value) => { remembered.set(key, value); } } };
 	const command = { command: process.execPath, args: ['-e', agent], env: process.env };
 	const store = { launch: async () => ({ ...command, baseArgs: [], env: {} }), sessionCommand: async () => command };
@@ -119,13 +139,15 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 	const workspaces = new TeamWorkspace(records, membersOf, id => tabs.get(id)?.busy, () => {});
 	// The wiring a window gives its sessions.
 	const hub = new TeamHub({
+		reasoningLevels: () => knownReasoningLevels(context),
 		team: id => records.get(id)?.team,
 		member: id => records.get(id)?.member,
 		members: id => membersOf(id).map(record => ({ id: record.id, title: record.localTitle, member: record.member })),
 		gitState: id => workspaces.gitState(id),
 		changes: (id, includeDiff) => workspaces.changes(id, includeDiff),
 		add(conductor, member, setup, title) {
-			mount({ id: member.name, agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: title, setup: { model: setup.model, mode: setup.mode }, cwd: records.get(conductor).cwd });
+			mount({ id: member.name, agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: title,
+				setup: { model: setup.model, mode: setup.mode, reasoning: member.reasoning }, cwd: records.get(conductor).cwd });
 			return member.name;
 		},
 		async prompt(id, text) {
@@ -166,7 +188,7 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 	try {
 		const team = {
 			name: 'Feature team', conductor: { agent: 'claude' }, isolation: 'isolated',
-			worker: { agent: 'codex', mode: 'auto', description: 'API specialist' },
+			worker: { agent: 'codex', mode: 'auto', model: 'pro', description: 'API specialist' },
 			reviewer: { agent: 'grok', mode: 'read', description: 'Check accessibility' },
 		};
 		mount({ id: 'conductor', agent: 'claude', pendingFirstPrompt: true, messages: [], team });
@@ -204,23 +226,30 @@ test('A conductor hands tasks to members that run with their own agent and mode,
 			turns: team.batch,
 			states: membersOf('conductor').map(record => [record.member.name, record.member.batch, record.member.state, record.member.reported]),
 			// What a role is set up with stays out of how the user's own chats start.
-			preferences: [...remembered.keys()].filter(key => key.startsWith('sessionOptions.')),
+			reasoning: membersOf('conductor').map(record => [record.setup.reasoning, record.options.effort]),
+			preferences: [...remembered].filter(([key]) => key.startsWith('sessionOptions.')),
 			offered: remembered.get('agentOptions.v1.codex'),
 		}, {
 			conductor: [['You', 'Ship part A'], ['Claude Code', 'Delegated.'], ['You', 'Team report']],
-			worker: [['You', 'Build part A.'], ['Codex', 'worker-1 did "Build part A." in auto mode.'],
-				['You', 'Check A.'], ['Codex', 'worker-1 did "Check A." in auto mode.']], workerRows: 6,
-			reviewer: [['You', 'Review part A.'], ['Grok Build', 'reviewer-1 did "Review part A." in read mode.']],
+			worker: [['You', 'Build part A.'], ['Codex', 'worker-1 did "Build part A." in auto mode with high reasoning.'],
+				['You', 'Check A.'], ['Codex', 'worker-1 did "Check A." in auto mode with high reasoning.']], workerRows: 6,
+			reviewer: [['You', 'Review part A.'], ['Grok Build', 'reviewer-1 did "Review part A." in read mode with low reasoning.']],
 			turns: 2,
 			states: [['worker-1', 1, 'done', true], ['reviewer-1', 1, 'done', true]],
-			preferences: [],
-			offered: { model: undefined, mode: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }, { value: 'read', name: 'Read Only' }] },
+			reasoning: [['high', 'high'], ['high', 'low']],
+			preferences: [['sessionOptions.v1.codex', { effort: 'low' }], ['sessionOptions.v1.grok', { effort: 'low' }]],
+			offered: {
+				model: [{ value: 'basic', name: 'Basic' }, { value: 'pro', name: 'Pro' }],
+				mode: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }, { value: 'read', name: 'Read Only' }],
+				reasoning: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }],
+			},
 		});
 
 		// A client without verified instruction support receives a folded brief only on its first prompt.
 		const fallback = { name: 'Fallback team', conductor: { agent: 'antigravity' }, worker: team.worker };
 		mount({ id: 'fallback', agent: 'antigravity', pendingFirstPrompt: true, messages: [], team: fallback });
 		for (let i = 0; i < 2; i++) { await tabs.get('fallback').send([{ type: 'text', text: 'Who are you?' }]); }
+		assert.match(prompts.get('fallback')[0], /Worker profile 1 \(Codex, pro, reasoning levels: low, medium\)/);
 		assert.deepEqual(rows('fallback'), [
 			['You', 'Who are you?'], ['Antigravity', 'Inline brief'],
 			['You', 'Who are you?'], ['Antigravity', 'No inline brief'],

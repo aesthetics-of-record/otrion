@@ -13,7 +13,7 @@ import { NullFilesConfigurationService, createFileStat } from '../../../../test/
 import { IExplorerService } from '../../../files/browser/files.js';
 import { ExplorerItem } from '../../../files/common/explorerModel.js';
 import { IFileService, IFileStat, IFileContent } from '../../../../../platform/files/common/files.js';
-import { IEditorService, MODAL_GROUP } from '../../../../services/editor/common/editorService.js';
+import { IEditorService, MODAL_GROUP, PreferredGroup } from '../../../../services/editor/common/editorService.js';
 import { ImageCarouselEditorInput } from '../../browser/imageCarouselEditorInput.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
@@ -44,7 +44,7 @@ suite('OpenImagesInCarouselFromExplorerAction', () => {
 
 	let instantiationService: TestInstantiationService;
 	let configService: TestConfigurationService;
-	let openedInputs: { input: ImageCarouselEditorInput; group: typeof MODAL_GROUP }[];
+	let openedInputs: { input: ImageCarouselEditorInput; group: PreferredGroup | undefined }[];
 	let infoMessages: string[];
 	let errorMessages: string[];
 
@@ -81,9 +81,9 @@ suite('OpenImagesInCarouselFromExplorerAction', () => {
 	}
 
 	function stubEditorService(): void {
-		instantiationService.stub(IEditorService, 'openEditor', async (input: unknown, _options: unknown, group: unknown) => {
+		instantiationService.stub(IEditorService, 'openEditor', async (input: unknown, _options: unknown, group?: PreferredGroup) => {
 			if (input instanceof ImageCarouselEditorInput) {
-				openedInputs.push({ input, group: group as typeof MODAL_GROUP });
+				openedInputs.push({ input, group });
 				disposables.add(input);
 			}
 			return undefined;
@@ -110,12 +110,20 @@ suite('OpenImagesInCarouselFromExplorerAction', () => {
 		await instantiationService.invokeFunction(command.handler, { attachments, startIndex: 2 });
 		assert.strictEqual(openedInputs.length, 0);
 		await instantiationService.invokeFunction(command.handler, { attachments, startIndex: 1 });
-		const { collection, startIndex } = openedInputs[0].input;
-		assert.strictEqual(startIndex, 1);
-		assert.strictEqual(collection.attachmentLayout, true);
-		assert.deepStrictEqual(collection.sections[0].images.map(image => [image.name, image.mimeType, image.data?.toString()]), [
-			['first.png', 'image/png', 'a'], ['second.webp', 'image/webp', 'b'],
-		]);
+		const { input, group } = openedInputs[0];
+		assert.deepStrictEqual({
+			group,
+			alwaysModal: input.getModalEditorOptions().alwaysModal,
+			startIndex: input.startIndex,
+			attachmentLayout: input.collection.attachmentLayout,
+			images: input.collection.sections[0].images.map(image => [image.name, image.mimeType, image.data?.toString()]),
+		}, {
+			group: MODAL_GROUP,
+			alwaysModal: true,
+			startIndex: 1,
+			attachmentLayout: true,
+			images: [['first.png', 'image/png', 'a'], ['second.webp', 'image/webp', 'b']],
+		});
 	});
 
 	test('single image file opens carousel with sibling images', async () => {
@@ -152,7 +160,7 @@ suite('OpenImagesInCarouselFromExplorerAction', () => {
 
 		await instantiationService.invokeFunction(command.handler);
 
-		assert.strictEqual(openedInputs.length, 1, 'Should open one editor');
+		assert.deepStrictEqual(openedInputs.map(({ group }) => group), [MODAL_GROUP]);
 		const input = openedInputs[0].input;
 		assert.strictEqual(input.collection.sections.length, 1);
 

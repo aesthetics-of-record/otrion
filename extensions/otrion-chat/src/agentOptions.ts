@@ -4,15 +4,17 @@ import type * as vscode from 'vscode';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AcpClient } from './acp';
+import { agentIds } from './agentCatalog';
 import type { AgentId, AgentStore } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
 
 type Choices = SessionOption['choices'];
 
-/** The models and modes an agent offers to a new session. */
+/** The models, modes and reasoning levels an agent offers to a new session. */
 export interface AgentOptions {
 	model?: Choices;
 	mode?: Choices;
+	reasoning?: Choices;
 }
 
 const key = (agent: AgentId) => 'agentOptions.v1.' + agent;
@@ -22,7 +24,7 @@ function pick(options: SessionOption[]): AgentOptions {
 		const found = options.find(option => option.kind === kind)?.choices.map(({ value, name }) => ({ value, name }));
 		return found?.length ? found : undefined;
 	};
-	return { model: choices('model'), mode: choices('mode') };
+	return { model: choices('model'), mode: choices('mode'), reasoning: choices('reasoning') };
 }
 
 /** The options an agent offered when a session last connected to it on this host. */
@@ -30,11 +32,17 @@ export function knownAgentOptions(context: vscode.ExtensionContext, agent: Agent
 	return context.globalState.get<AgentOptions>(key(agent));
 }
 
+/** The values a conductor can pass to delegate, keyed by the profile's agent. */
+export function knownReasoningLevels(context: vscode.ExtensionContext): Partial<Record<AgentId, string[]>> {
+	return Object.fromEntries(agentIds.map(agent => [agent, knownAgentOptions(context, agent)?.reasoning?.map(choice => choice.value)]));
+}
+
 /** Keeps what an agent offers, so that team roles can be set up without connecting to it. */
 export async function rememberAgentOptions(context: vscode.ExtensionContext, agent: AgentId, options: SessionOption[]) {
 	const offered = pick(options);
-	if ((offered.model || offered.mode) && JSON.stringify(offered) !== JSON.stringify(knownAgentOptions(context, agent))) {
-		await context.globalState.update(key(agent), offered);
+	const current = offered.model || offered.mode || offered.reasoning ? offered : undefined;
+	if (JSON.stringify(current) !== JSON.stringify(knownAgentOptions(context, agent))) {
+		await context.globalState.update(key(agent), current);
 	}
 	return offered;
 }

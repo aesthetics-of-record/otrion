@@ -11,12 +11,13 @@ import { URI } from '../../../../base/common/uri.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { localize } from '../../../../nls.js';
 import { ConfirmResult } from '../../../../platform/dialogs/common/dialogs.js';
+import { IModalEditorOptions, IModalEditorOptionsProvider } from '../../../../platform/editor/common/editor.js';
 import { registerIcon } from '../../../../platform/theme/common/iconRegistry.js';
 import { IImageCarouselCollection } from './imageCarouselTypes.js';
 
 const imageCarouselEditorIcon = registerIcon('image-carousel-editor-label-icon', Codicon.fileMedia, localize('imageCarouselEditorLabelIcon', 'Icon of the image carousel editor label.'));
 
-export class ImageCarouselEditorInput extends EditorInput {
+export class ImageCarouselEditorInput extends EditorInput implements IModalEditorOptionsProvider {
 	static readonly ID = 'workbench.input.imageCarousel';
 
 	private _resource: URI;
@@ -32,6 +33,10 @@ export class ImageCarouselEditorInput extends EditorInput {
 
 	override get capabilities(): EditorInputCapabilities {
 		return super.capabilities | EditorInputCapabilities.Singleton | EditorInputCapabilities.RequiresModal;
+	}
+
+	getModalEditorOptions(): IModalEditorOptions {
+		return { alwaysModal: true };
 	}
 
 	/**

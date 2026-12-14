@@ -168,7 +168,7 @@ Select a task to read the conversation, answer requests or send a follow-up. Ope
 
 Agents must accept local MCP programs. Claude Code reads role instructions from the `otrion-team` MCP server. Codex sees only about 247 characters of the first line, Antigravity ignores the instructions and Grok support is unverified. These three agents receive the full instructions in the first prompt and reminders in reports or follow-ups. Otrion uses the same fallback for Claude Code instructions over 3,000 characters.
 
-The conductor calls `delegate` with a worker profile and assignment. Use `dependsOn` to name earlier tasks and `files` to list workspace-relative paths or globs the worker may edit. Omitting `files` claims the whole workspace. `files: []` declares read-only work. The conductor can also `stop` and `retry` tasks. Team members use `status` and `message` to coordinate.
+The conductor calls `delegate` with a worker profile and assignment. Use `dependsOn` to name earlier tasks and `files` to list workspace-relative paths or globs the worker may edit. Omitting `files` claims the whole workspace. `files: []` declares read-only work. When an agent advertises reasoning levels, the team brief lists them per worker profile and the conductor can pass `reasoning` to choose one for a task. The conductor can also `stop` and `retry` tasks. Team members use `status` and `message` to coordinate.
 
 Each worker’s final report must include **Summary**, **Changes** (what changed in each file), **Verification** (commands and results) and **Open issues / not verified**. If the reply has fewer than 80 non-whitespace characters, Otrion asks once for a complete report. Follow-ups retain earlier replies awaiting delivery.
 

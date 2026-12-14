@@ -913,7 +913,7 @@ export class SettingsEditor2 extends EditorPane {
 
 		if (!platform.isWeb && !this.environmentService.isSessionsWindow) {
 			// Looks like the settings target tabs, and opens the settings of the Otrion chat extension.
-			const otrionSettingsBar = this._register(new ActionBar(DOM.append(headerControlsContainer, $('.settings-tabs-widget.otrion-settings-tab')), {
+			const otrionSettingsBar = this._register(new ActionBar(DOM.append(targetWidgetContainer, $('.settings-tabs-widget.otrion-settings-tab')), {
 				ariaLabel: localize('otrionSettingsBarAriaLabel', "Other Settings")
 			}));
 			otrionSettingsBar.push(this._register(new Action('otrion.settings.open', localize('otrionSettingsTab', "Otrion Settings"), undefined, true,

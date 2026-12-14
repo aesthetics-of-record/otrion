@@ -114,6 +114,7 @@ export interface TeamMember {
 	/** Original assignment and selected roster entry (one-based). */
 	task?: string;
 	profile?: number;
+	reasoning?: string;
 	/** The original declaration. Missing means unknown scope, [] means read-only. */
 	files?: string[];
 	observedFiles?: string[];
@@ -221,15 +222,21 @@ const conductorRules = [
 	'Use changes with a worker’s name to verify its files, line counts and diff when available. Do not poll or conclude while work is pending.',
 ];
 
+type ReasoningLevels = Partial<Record<AgentId, string[]>>;
+
 /** Static MCP instructions, also usable inline for clients that ignore that field. */
-export function conductorBrief(team: TeamSetup) {
-	const model = (role: RoleSetup) => agents[role.agent].name + (role.model ? ', ' + role.model : '');
+export function conductorBrief(team: TeamSetup, levels: ReasoningLevels = {}) {
+	const describe = (role: RoleSetup) => {
+		const choices = levels[role.agent];
+		return agents[role.agent].name + (role.model ? ', ' + role.model : '') + (choices?.length ? ', reasoning levels: ' + choices.join(', ') : '');
+	};
 	const summary = 'Otrion team conductor. Delegate implementation to workers with complete tasks. Declare files ([] = read-only). End your turn after delegating. Batched reports arrive automatically.';
 	return summary + block('role="conductor"', [
 		'You are the conductor of the team "' + team.name + '" in Otrion. Plan the work, use otrion-team tools and answer the user.',
-		...(team.workers ?? [team.worker]).map((worker, i) => '- Worker profile ' + (i + 1) + ' (' + model(worker) + '): ' + (worker.description || 'General implementation and investigation.')),
-		...(team.reviewer ? ['- reviewer (' + model(team.reviewer) + '), read-only: ' + (team.reviewer.description || 'Check finished work and report problems.')] : []),
+		...(team.workers ?? [team.worker]).map((worker, i) => '- Worker profile ' + (i + 1) + ' (' + describe(worker) + '): ' + (worker.description || 'General implementation and investigation.')),
+		...(team.reviewer ? ['- reviewer (' + describe(team.reviewer) + '), read-only: ' + (team.reviewer.description || 'Check finished work and report problems.')] : []),
 		'- Delegate implementation to workers even for small changes. Answer questions yourself.',
+		'- Pass `reasoning` to `delegate` per task (higher for hard work, lower for simple work), or omit it to keep the agent\'s default.',
 		...conductorRules.map(rule => '- ' + rule),
 		'- Workspace policy: ' + (team.isolation ?? 'shared') + '. Auto isolates independent overlapping edits unless shared is requested. Shared overlapping edits run in sequence. Isolation requires a Git commit. Worktrees start at HEAD with non-ignored edits copied for dependent tasks. The user must apply isolated changes before dependents in another folder can start.',
 		'- Use dependsOn with earlier member names to start dependent work automatically. Coordinate via message. Failures, interruptions, blockers and messages arrive promptly.',
@@ -285,6 +292,7 @@ interface SentReport {
 /** What the hub needs from the window that runs the sessions. */
 export interface TeamSessions {
 	team(conductor: string): TeamSetup | undefined;
+	reasoningLevels(): ReasoningLevels;
 	/** A session's place in a team, for the session of a member. */
 	member(session: string): TeamMember | undefined;
 	/** The sessions a conductor delegated to, oldest first. */
@@ -375,7 +383,7 @@ function profileNumber(team: TeamSetup, input: unknown = 1) {
 	return input;
 }
 
-function roleSetup(team: TeamSetup, member: TeamMember) {
+function roleSetup(team: TeamSetup, member: Pick<TeamMember, 'role' | 'profile'>) {
 	return member.role === 'reviewer' ? team.reviewer! : team.workers?.[(member.profile ?? 1) - 1] ?? team.worker;
 }
 
@@ -453,7 +461,7 @@ export class TeamHub {
 		const member = this.sessions.member(session);
 		const team = this.sessions.team(member?.parent ?? session);
 		if (!team) { return ''; }
-		if (!member) { return conductorBrief(team); }
+		if (!member) { return conductorBrief(team, this.sessions.reasoningLevels()); }
 		return memberBrief(member, roleSetup(team, member)?.description, this.#isolated(member));
 	}
 
@@ -567,6 +575,15 @@ export class TeamHub {
 					dependencies.add(member.supersededBy ?? member.name);
 				}
 				const worker = role === 'worker';
+				const target = { role, profile: worker ? profileNumber(team, input.profile) : undefined };
+				const { reasoning } = input;
+				if (reasoning !== undefined) {
+					const levels = this.sessions.reasoningLevels()[roleSetup(team, target).agent];
+					if (levels?.length && !levels.some(level => level === reasoning)) {
+						throw new Error('Invalid reasoning level for ' + (worker ? 'worker profile ' + target.profile : role) + '. Valid values: ' + levels.join(', ') + '.');
+					}
+					if (typeof reasoning !== 'string') { throw new Error('The reasoning level must be a string.'); }
+				}
 				let workspaceOf: string | undefined;
 				if (!worker && input.workspaceOf) {
 					const owner = findMember(members, input.workspaceOf).member;
@@ -584,7 +601,7 @@ export class TeamHub {
 				const title = text(input.title, 80) || task.split(/\r?\n/)[0].slice(0, 80);
 				team.batch ??= 1; // A conductor already running when an older window was replaced.
 				const member = this.#add(conductor, team, title, {
-					role, task, profile: worker ? profileNumber(team, input.profile) : undefined,
+					...target, task, reasoning,
 					batch: team.batch, report: input.report ?? 'batch',
 					files, dependsOn: [...dependencies], workspaceOf,
 					isolated: worker && (team.isolation === 'isolated' || conflicting || (team.isolation === 'auto' && input.isolated === true)),
@@ -630,8 +647,14 @@ export class TeamHub {
 		}
 		const members = this.sessions.members(old.parent);
 		const title = findMember(members, old.name).title;
+		const target = { role: old.role, profile: old.role === 'worker' ? profileNumber(team, profile ?? old.profile) : undefined };
+		let reasoning = old.reasoning;
+		if (reasoning !== undefined && target.profile !== old.profile) {
+			const levels = this.sessions.reasoningLevels()[roleSetup(team, target).agent];
+			if (levels?.length && !levels.includes(reasoning)) { reasoning = undefined; }
+		}
 		const replacement = this.#add(old.parent, team, title, {
-			role: old.role, profile: old.role === 'worker' ? profileNumber(team, profile ?? old.profile) : undefined,
+			...target, reasoning,
 			task: old.task, files: old.files, dependsOn: old.dependsOn, attempt: (old.attempt ?? 1) + 1,
 			batch: old.batch, report: old.report,
 			workspaceOf: old.worktree && !old.applied && !old.discarded ? old.name : old.role === 'reviewer' ? old.workspaceOf : undefined,
@@ -943,7 +966,7 @@ export class TeamHub {
 		team.delivery = sent;
 		let failure: string | undefined;
 		try {
-			const reminder = inlineBrief(team.conductor.agent, conductorBrief(team)) ? block('role="conductor" reminder="true"', conductorRules) : '';
+			const reminder = inlineBrief(team.conductor.agent, this.instructions(conductor)) ? block('role="conductor" reminder="true"', conductorRules) : '';
 			failure = await this.sessions.prompt(conductor, '<otrion-team-report>\n' + parts.join('\n\n') + reminder + '\n</otrion-team-report>',
 				() => this.#reporting.has(conductor) && team.delivery === sent);
 		} catch (error) {
