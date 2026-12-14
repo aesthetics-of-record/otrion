@@ -157,6 +157,13 @@ function emptyWorkspace(context: vscode.ExtensionContext) {
 	return vscode.Uri.joinPath(context.globalStorageUri, 'empty-workspace');
 }
 
+/** Match the session's working directory against all open roots, including their subfolders. */
+export function inSessionWorkspace(context: vscode.ExtensionContext, cwd: string | undefined) {
+	if (!cwd || !isAbsolute(cwd)) { return false; }
+	if (!vscode.workspace.workspaceFolders?.length) { return relative(emptyWorkspace(context).fsPath, cwd) === ''; }
+	return !!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(resolve(cwd)));
+}
+
 export async function workspaceDirectory(context: vscode.ExtensionContext) {
 	const folder = defaultFolder();
 	if (folder) {

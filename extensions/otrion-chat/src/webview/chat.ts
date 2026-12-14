@@ -250,8 +250,12 @@ let sidebarPending = false;
 let sidebarRefreshTimer: number | undefined;
 const choiceContent = new WeakMap<HTMLButtonElement, string>();
 
-function refreshSidebar() {
+function refreshSidebar(render = false) {
 	if (!sessionsSidebar.hidden) {
+		if (render) {
+			if (!sidebarChoices.length) { element('sidebar-status').dataset.status = 'Loading sessions…'; }
+			renderSessionChoices(true);
+		}
 		sidebarPending = true;
 		post({ type: 'listHistory', sidebar: true, request: ++sidebarRequest });
 	}
@@ -941,9 +945,7 @@ window.addEventListener('message', ({ data }) => {
 		} else {
 			showPanel();
 			sidebarSearch.value = '';
-			if (!sidebarChoices.length) { element('sidebar-status').dataset.status = 'Loading sessions…'; }
-			renderSessionChoices(true);
-			refreshSidebar();
+			refreshSidebar(true);
 			sidebarRefreshTimer = window.setInterval(() => {
 				if (!document.hidden && !sidebarPending) { refreshSidebar(); }
 			}, 60_000);
@@ -990,7 +992,8 @@ window.addEventListener('message', ({ data }) => {
 		renderSessionChoices();
 	} else if (data.type === 'dismissHistory') {
 		if (menuKind === 'history') { showPanel(); }
-		refreshSidebar();
+		sidebarChoices = [];
+		refreshSidebar(true);
 	} else if (data.type === 'gitState') {
 		if (data.tabId === tabId && (!metadata.cwd || data.cwd === metadata.cwd)) { composerGit.render(data.git, data.cwd, data.canInit); }
 	} else if (data.type === 'team') {

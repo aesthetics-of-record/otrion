@@ -3,7 +3,7 @@
 import * as vscode from 'vscode';
 import { AcpClient, type AgentSessionInfo } from './acp';
 import { agents, AgentStore, allowed, type AgentId } from './agents';
-import { workspaceDirectory } from './chatSession';
+import { inSessionWorkspace, workspaceDirectory } from './chatSession';
 
 export class SessionHistory {
 	readonly entries = new Map<string, AgentSessionInfo & { agent: AgentId }>();
@@ -45,13 +45,14 @@ export class SessionHistory {
 				await client.listSessions(this.context.extension.packageJSON.version, sessions => {
 					if (generation !== this.generation) { return; }
 					for (const info of sessions) {
+						if (!inSessionWorkspace(this.context, info.cwd)) { continue; }
 						next.set(agent + '/' + info.sessionId, { ...info, agent });
 					}
 				});
 			} catch (error) {
 				errors.set(agent, agents[agent].name + ' · ' + error.message);
 				for (const [id, info] of this.entries) {
-					if (info.agent === agent && !next.has(id)) { next.set(id, info); }
+					if (info.agent === agent && !next.has(id) && inSessionWorkspace(this.context, info.cwd)) { next.set(id, info); }
 				}
 			} finally {
 				if (client) { this.clients.delete(client); client.dispose(); }
