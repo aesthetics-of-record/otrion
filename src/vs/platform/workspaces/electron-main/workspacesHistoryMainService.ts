@@ -3,28 +3,23 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { app, JumpListCategory, JumpListItem } from 'electron';
-import { coalesce } from '../../../base/common/arrays.js';
+import { app } from 'electron';
 import { ThrottledDelayer } from '../../../base/common/async.js';
 import { Emitter, Event as CommonEvent } from '../../../base/common/event.js';
-import { normalizeDriveLetter, splitRecentLabel } from '../../../base/common/labels.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { Schemas } from '../../../base/common/network.js';
-import { join } from '../../../base/common/path.js';
 import { isMacintosh, isWindows } from '../../../base/common/platform.js';
 import { basename, dirname, extUriBiasedIgnorePathCase, isEqual, originalFSPath } from '../../../base/common/resources.js';
 import { URI } from '../../../base/common/uri.js';
 import { Promises } from '../../../base/node/pfs.js';
 import { localize } from '../../../nls.js';
-import { ChatAIDisabledSettingId } from '../../chat/common/chatSettings.js';
-import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { createDecorator } from '../../instantiation/common/instantiation.js';
 import { ILifecycleMainService, LifecycleMainPhase } from '../../lifecycle/electron-main/lifecycleMainService.js';
 import { ILogService } from '../../log/common/log.js';
 import { StorageScope, StorageTarget } from '../../storage/common/storage.js';
 import { IApplicationStorageMainService } from '../../storage/electron-main/storageMainService.js';
 import { IRecent, IRecentFile, IRecentFolder, IRecentlyOpened, IRecentWorkspace, isRecentFile, isRecentFolder, isRecentWorkspace, restoreRecentlyOpened, toStoreData } from '../common/workspaces.js';
-import { IWorkspaceIdentifier, WORKSPACE_EXTENSION } from '../../workspace/common/workspace.js';
+import { IWorkspaceIdentifier } from '../../workspace/common/workspace.js';
 import { getWorkspaceIdentifier } from '../common/workspaceIdentifier.js';
 import { IWorkspacesManagementMainService } from './workspacesManagementMainService.js';
 import { ResourceMap } from '../../../base/common/map.js';
@@ -62,8 +57,7 @@ export class WorkspacesHistoryMainService extends Disposable implements IWorkspa
 		@ILifecycleMainService private readonly lifecycleMainService: ILifecycleMainService,
 		@IApplicationStorageMainService private readonly applicationStorageMainService: IApplicationStorageMainService,
 		@IDialogMainService private readonly dialogMainService: IDialogMainService,
-		@IEnvironmentMainService private readonly environmentMainService: IEnvironmentMainService,
-		@IConfigurationService private readonly configurationService: IConfigurationService
+		@IEnvironmentMainService private readonly environmentMainService: IEnvironmentMainService
 	) {
 		super();
 
@@ -109,13 +103,6 @@ export class WorkspacesHistoryMainService extends Disposable implements IWorkspa
 
 				if (!alreadyExistsInHistory && !shouldBeFiltered) {
 					files.push(recent);
-
-					// Add to recent documents (Windows only, macOS later)
-					// Skip in portable mode to avoid leaving traces on the machine
-					// Skip in the sessions app to avoid polluting the jump list
-					if (isWindows && recent.fileUri.scheme === Schemas.file && !this.environmentMainService.isPortable) {
-						app.addRecentDocument(recent.fileUri.fsPath);
-					}
 				}
 			}
 		}
@@ -356,7 +343,7 @@ export class WorkspacesHistoryMainService extends Disposable implements IWorkspa
 
 	private readonly macOSRecentDocumentsUpdater = this._register(new ThrottledDelayer<void>(800));
 
-	private async handleWindowsJumpList(): Promise<void> {
+	private handleWindowsJumpList(): void {
 		if (!isWindows) {
 			return; // only on windows
 		}
@@ -366,156 +353,20 @@ export class WorkspacesHistoryMainService extends Disposable implements IWorkspa
 			return;
 		}
 
-		await this.updateWindowsJumpList();
-		this._register(this.onDidChangeRecentlyOpened(() => this.updateWindowsJumpList()));
-		this._register(this.configurationService.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration(ChatAIDisabledSettingId)) {
-				this.updateWindowsJumpList();
-			}
-		}));
-	}
-
-	private async updateWindowsJumpList(): Promise<void> {
-		if (!isWindows) {
-			return; // only on windows
-		}
-
-		const jumpList: JumpListCategory[] = [];
-		let recentWorkspaces = this.getWindowsJumpListWorkspaces((await this.getRecentlyOpened()).workspaces);
-
-		// Tasks
-		const tasks: JumpListItem[] = [
-			{
-				type: 'task',
-				title: localize('newWindow', "New Window"),
-				description: localize('newWindowDesc', "Opens a new window"),
-				program: process.execPath,
-				args: '-n', // force new window
-				iconPath: process.execPath,
-				iconIndex: 0
-			}
-		];
-
-		// Agents Window (hidden when AI features are disabled)
-		if (this.configurationService.getValue<boolean>(ChatAIDisabledSettingId) !== true) {
-			tasks.push({
-				type: 'task',
-				title: localize('agentsWindow', "Agents Window"),
-				description: localize('openAgentsWindowDesc', "Opens the Agents Window"),
-				program: process.execPath,
-				args: '--agents',
-				iconPath: join(this.environmentMainService.appRoot, 'resources/win32/sessions.ico'),
-				iconIndex: 0
-			});
-		}
-
-		jumpList.push({
-			type: 'tasks',
-			items: tasks
-		});
-
-		// Recent Workspaces
-		if (recentWorkspaces.length > 0) {
-
-			// The user might have meanwhile removed items from the jump list and we have to respect that
-			// so we need to update our list of recent paths with the choice of the user to not add them again
-			// Also: Windows will not show our custom category at all if there is any entry which was removed
-			// by the user! See https://github.com/microsoft/vscode/issues/15052
-			const jumpListSettings = app.getJumpListSettings();
-			const toRemove: URI[] = [];
-			for (const item of jumpListSettings.removedItems) {
-				const args = item.args;
-				if (args) {
-					const match = /^--(folder|file)-uri\s+"([^"]+)"$/.exec(args);
-					if (match) {
-						toRemove.push(URI.parse(match[2]));
-					}
-				}
-			}
-			await this.removeRecentlyOpened(toRemove);
-			recentWorkspaces = this.getWindowsJumpListWorkspaces((await this.getRecentlyOpened()).workspaces);
-
-			// Add entries up to the slot count Explorer requested (jumpListSettings.minItems).
-			let hasWorkspaces = false;
-			const items: JumpListItem[] = coalesce(recentWorkspaces.slice(0, jumpListSettings.minItems).map(recent => {
-				const workspace = isRecentWorkspace(recent) ? recent.workspace : recent.folderUri;
-
-				const { title, description } = this.getWindowsJumpListLabel(workspace, recent.label);
-				let args;
-				if (URI.isUri(workspace)) {
-					args = `--folder-uri "${workspace.toString()}"`;
-				} else {
-					hasWorkspaces = true;
-					args = `--file-uri "${workspace.configPath.toString()}"`;
-				}
-
-				return {
-					type: 'task',
-					title: title.substr(0, 255), 				// Windows seems to be picky around the length of entries
-					description: description.substr(0, 255),	// (see https://github.com/microsoft/vscode/issues/111177)
-					program: process.execPath,
-					args,
-					iconPath: 'explorer.exe', // simulate folder icon
-					iconIndex: 0
-				};
-			}));
-
-			if (items.length > 0) {
-				jumpList.push({
-					type: 'custom',
-					name: hasWorkspaces ? localize('recentFoldersAndWorkspaces', "Recent Folders & Workspaces") : localize('recentFolders', "Recent Folders"),
-					items
-				});
-			}
-		}
-
-		// Recent
-		jumpList.push({
-			type: 'recent' // this enables to show files in the "recent" category
-		});
-
+		// Otrion does not expose any taskbar jump list entries (no "New Window" or
+		// "Agents Window" tasks, no recent folders or files). Reset any custom jump list
+		// a previous version may have registered and drop recent documents so that
+		// Windows does not show them either.
 		try {
-			const res = app.setJumpList(jumpList);
+			const res = app.setJumpList(null);
 			if (res && res !== 'ok') {
-				this.logService.warn(`updateWindowsJumpList#setJumpList unexpected result: ${res}`);
+				this.logService.warn(`handleWindowsJumpList#setJumpList unexpected result: ${res}`);
 			}
 		} catch (error) {
-			this.logService.warn('updateWindowsJumpList#setJumpList', error); // since setJumpList is relatively new API, make sure to guard for errors
-		}
-	}
-
-	private getWindowsJumpListWorkspaces(workspaces: Array<IRecentWorkspace | IRecentFolder>): Array<IRecentWorkspace | IRecentFolder> {
-		return workspaces.filter(recent => isRecentFolder(recent) || !this.isAgentSessionsWorkspace(recent.workspace));
-	}
-
-	private getWindowsJumpListLabel(workspace: IWorkspaceIdentifier | URI, recentLabel: string | undefined): { title: string; description: string } {
-
-		// Prefer recent label
-		if (recentLabel) {
-			return { title: splitRecentLabel(recentLabel).name, description: recentLabel };
+			this.logService.warn('handleWindowsJumpList#setJumpList', error);
 		}
 
-		// Single Folder
-		if (URI.isUri(workspace)) {
-			return { title: basename(workspace), description: this.renderJumpListPathDescription(workspace) };
-		}
-
-		// Workspace: Untitled
-		if (this.workspacesManagementMainService.isUntitledWorkspace(workspace)) {
-			return { title: localize('untitledWorkspace', "Untitled (Workspace)"), description: '' };
-		}
-
-		// Workspace: normal
-		let filename = basename(workspace.configPath);
-		if (filename.endsWith(WORKSPACE_EXTENSION)) {
-			filename = filename.substr(0, filename.length - WORKSPACE_EXTENSION.length - 1);
-		}
-
-		return { title: localize('workspaceName', "{0} (Workspace)", filename), description: this.renderJumpListPathDescription(workspace.configPath) };
-	}
-
-	private renderJumpListPathDescription(uri: URI) {
-		return uri.scheme === 'file' ? normalizeDriveLetter(uri.fsPath) : uri.toString();
+		app.clearRecentDocuments();
 	}
 
 	private async updateMacOSRecentDocuments(): Promise<void> {
