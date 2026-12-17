@@ -118,6 +118,7 @@ export interface IDictationRuntimeProductConfig {
 
 export interface IProductConfiguration {
 	readonly otrionVersion?: string;
+	readonly otrionLinuxPackage?: 'deb';
 	readonly otrionUpdateRepository?: string;
 	readonly otrionMacSignedUpdates?: boolean;
 	readonly version: string;

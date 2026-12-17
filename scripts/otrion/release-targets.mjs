@@ -30,6 +30,9 @@ if (mode === 'matrix') {
 	for (const target of targets) {
 		const { platform, arch } = target;
 		console.log(desktopAsset(target));
+		if (platform === 'linux') {
+			console.log(`Otrion-${version}-linux-${arch}.deb`);
+		}
 		if (platform === 'darwin') {
 			console.log(`Otrion-${version}-macos-${arch}.zip`);
 			console.log(`Otrion-${version}-macos-${arch}.zip.json`);
@@ -45,7 +48,11 @@ if (mode === 'matrix') {
 	for (const [arch, label] of Object.entries(architectures)) {
 		const links = Object.entries(platforms).map(([platform, format]) => {
 			const target = targets.find(target => target.platform === platform && target.arch === arch);
-			return target ? `[${format}](${downloadBase}/${desktopAsset(target)})` : '—';
+			if (!target) {
+				return '—';
+			}
+			const archive = `[${format}](${downloadBase}/${desktopAsset(target)})`;
+			return platform === 'linux' ? `[DEB](${downloadBase}/Otrion-${version}-linux-${arch}.deb) · ${archive}` : archive;
 		});
 		console.log(`| ${label} | ${links.join(' | ')} |`);
 	}
