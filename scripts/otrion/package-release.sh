@@ -65,6 +65,7 @@ case "$platform" in
     ;;
   linux)
     verify_product "$app/resources/app/product.json"
+    node scripts/otrion/package-deb.mts "$app" "$out" "$arch"
     bash scripts/otrion/package-linux.sh "$app" "$version" "$out/Otrion-$version-linux-$arch.tar.gz"
     ;;
 esac

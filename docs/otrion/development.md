@@ -259,3 +259,13 @@ If conflicts arise, preserve Otrion's product identifiers and incorporate new up
 To review upstream development between releases, run `git fetch upstream main` followed by `git log --oneline HEAD..upstream/main`.
 
 Otrion uses Open VSX for extension searches, downloads, and extension pages. Change both base URLs in **Otrion Settings → Extensions**, save, and reload the window. **Restore Open VSX defaults** clears the override. The agent marks bundled with the settings page come from the [ACP registry](https://github.com/agentclientprotocol/registry).
+
+## Linux Debian packages
+
+The release workflow builds `.deb` and `.tar.gz` desktop packages for x64 and ARM64 on Ubuntu 24.04. Pop!_OS and Ubuntu users can install the matching Debian package with `sudo apt install ./Otrion-0.3.10-linux-x64.deb`. Debian package versions follow `product.json`'s `otrionVersion`.
+
+Run `bash scripts/otrion/package-release.sh` on Linux to generate both formats in `dist/v<version>/`. Install `dpkg-dev` in addition to the Linux build prerequisites. To package an existing desktop build, run `node scripts/otrion/package-deb.mts ../VSCode-linux-x64 dist/v0.3.10 x64`.
+
+The Debian package registers the application menu entry, `otrion` command, workspace MIME type, and `otrion://` URL handler. It installs under `/usr/share/otrion` and leaves user profiles intact on removal. It does not register an APT repository. The application's update action downloads the next Debian package, which can be installed with `sudo apt install ./<package>.deb`. Archive installations retain their existing in-app update flow.
+
+CI verifies the package metadata, installation, CLI startup, desktop entries, reinstallation, and removal on each Linux architecture before publishing. A version change merged into `main` builds all release targets and publishes the complete asset set, including both Debian packages and their download links.

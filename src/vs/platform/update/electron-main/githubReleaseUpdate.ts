@@ -31,10 +31,10 @@ export class GitHubReleaseFeed {
 	static fromProduct(product: IProductService): GitHubReleaseFeed | undefined {
 		const repository = product.otrionUpdateRepository;
 		const url = getGitHubReleaseUrl(repository);
-		return repository && url ? new GitHubReleaseFeed(url, repository, product.otrionVersion ?? '') : undefined;
+		return repository && url ? new GitHubReleaseFeed(url, repository, product.otrionVersion ?? '', product.otrionLinuxPackage) : undefined;
 	}
 
-	private constructor(readonly url: string, private readonly repository: string, private readonly version: string) { }
+	private constructor(readonly url: string, private readonly repository: string, private readonly version: string, private readonly linuxPackage?: 'deb') { }
 
 	async fetch(requestService: IRequestService, callSite: string, token: CancellationToken, currentVersion = this.version): Promise<IUpdate | null> {
 		const headers = { 'Accept': 'application/vnd.github+json', 'User-Agent': `Otrion/${this.version}` };
@@ -42,7 +42,7 @@ export class GitHubReleaseFeed {
 		if (context.res.statusCode === 404) {
 			return null;
 		}
-		return selectGitHubReleaseUpdate(this.repository, currentVersion, process.platform, process.arch, await asJson<IGitHubRelease>(context));
+		return selectGitHubReleaseUpdate(this.repository, currentVersion, process.platform, process.arch, await asJson<IGitHubRelease>(context), this.linuxPackage);
 	}
 
 	macFeedUrl(update?: IUpdate): string {
@@ -59,7 +59,7 @@ function parseVersion(version: string): number[] | undefined {
 	return parts.every(Number.isSafeInteger) ? parts : undefined;
 }
 
-export function selectGitHubReleaseUpdate(repository: string, currentVersion: string, platform: string, arch: string, release: IGitHubRelease | null): IUpdate | null {
+export function selectGitHubReleaseUpdate(repository: string, currentVersion: string, platform: string, arch: string, release: IGitHubRelease | null, linuxPackage?: 'deb'): IUpdate | null {
 	if (typeof release?.tag_name !== 'string' || !release.tag_name.startsWith('v') || release.draft || release.prerelease || !Array.isArray(release.assets)) {
 		return null;
 	}
@@ -78,7 +78,7 @@ export function selectGitHubReleaseUpdate(repository: string, currentVersion: st
 	const filename = {
 		win32: `Otrion-${productVersion}-windows-${arch}-setup.exe`,
 		darwin: `Otrion-${productVersion}-macos-${arch}.zip`,
-		linux: `Otrion-${productVersion}-linux-${arch}.tar.gz`,
+		linux: `Otrion-${productVersion}-linux-${arch}.${linuxPackage ?? 'tar.gz'}`,
 	}[platform];
 
 	const url = `https://github.com/${repository}/releases/download/${release.tag_name}/${filename}`;
