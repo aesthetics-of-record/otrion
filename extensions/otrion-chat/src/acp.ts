@@ -41,8 +41,6 @@ export interface SessionUpdate {
 	availableCommands?: { name: string; description?: string }[];
 	configOptions?: unknown;
 	currentModeId?: string;
-	size?: number;
-	used?: number;
 	sessionUpdate: string;
 	messageId?: string;
 	content?: ContentBlock | ToolContent[];
@@ -85,7 +83,6 @@ export interface AccountQuota {
 
 export interface PromptResult {
 	stopReason?: string;
-	usage?: { totalTokens?: number; inputTokens?: number; outputTokens?: number };
 }
 
 interface AcpResult extends PromptResult {
@@ -142,7 +139,7 @@ export class AcpClient {
 	#sessionId?: string;
 	#configOptions: { category?: string; id?: string }[] = [];
 	#legacyOptions = new Map<'mode' | 'model', LegacyOption>();
-	// Some adapters publish usage or settings before replying to session/new.
+	// Some adapters publish settings before replying to session/new.
 	#initialUpdates = new Map<string, SessionUpdate[]>();
 	get closed() { return this.#closed; }
 
@@ -548,7 +545,7 @@ export class AcpClient {
 					} else {
 						this.#update(update);
 					}
-				} else if (!this.#sessionId && (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update' || update.sessionUpdate === 'available_commands_update' || update.sessionUpdate === 'notice')) {
+				} else if (!this.#sessionId && (update.sessionUpdate === 'config_option_update' || update.sessionUpdate === 'current_mode_update' || update.sessionUpdate === 'available_commands_update' || update.sessionUpdate === 'notice')) {
 					const updates = this.#initialUpdates.get(sessionId) ?? [];
 					updates.push(update);
 					this.#initialUpdates.set(sessionId, updates);

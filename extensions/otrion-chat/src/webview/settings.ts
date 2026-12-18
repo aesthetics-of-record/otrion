@@ -18,14 +18,12 @@
 		host.postMessage({ action: 'navigate', page: id.slice('page-'.length) });
 	}
 	const openPlugins = createPluginBrowser(host, navigate);
-	const openOrchestrators = createOrchestratorPage(host, navigate);
 	for (const button of navigation) {
 		button.addEventListener('click', () => {
 			if (button.getAttribute('aria-current') === 'page') { return; }
 			const id = button.getAttribute('aria-controls')!;
 			navigate(id);
 			if (id === 'page-plugins') { openPlugins(); }
-			if (id === 'page-orchestrators') { openOrchestrators(); }
 		});
 	}
 
@@ -240,10 +238,6 @@
 			}
 		}
 		if (data.focusMarketplace) { showPage('page-general'); }
-		if (data.focusOrchestrators) {
-			showPage('page-orchestrators');
-			openOrchestrators();
-		}
 		if (data.gallery) {
 			service.value = data.gallery.serviceUrl;
 			item.value = data.gallery.itemUrl;

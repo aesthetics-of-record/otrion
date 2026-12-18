@@ -11,6 +11,10 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	const placeholder = 'Ask about your code, @ for context, / for commands…';
 	const arrow = icon('M12 19V5m-6 6 6-6 6 6');
 	const gitIcon = icon('M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6 M18 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6c0 5-8 2-10 7');
+	const compareIcon = icon('M3 5h7v14H3z M14 5h7v14h-7z');
+	const close = icon('M6 6l12 12M18 6 6 18');
+	const agentAction = (id: string, label: string, glyph: string) =>
+		`<button type="button" data-agent-action="${id}" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${glyph}<span>${label}</span>${icon('m9 6 6 6-6 6')}</button>`;
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${web.cspSource} https: data:; style-src ${web.cspSource} 'nonce-${nonce}'; script-src ${web.cspSource};">
@@ -26,22 +30,11 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<template id="copy-action"><button type="button" class="transcript-action">${icon('M10.5 3.5h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z M4.5 7.5v11a2 2 0 0 0 2 2h9')}${icon('m4.5 12 4.3 4.3q.7.7 1.4 0l9.3-9.3')}</button></template>
 	<div id="chat-loading" role="status"><img src="${resource(media, 'orbit.svg')}" width="32" height="32" alt=""><span>Loading chat…</span></div>
 	<div id="chat-column">
-	<nav id="team-bar" aria-label="Team" hidden>
-		<div class="team-heading">
-			<button type="button" id="team-toggle" aria-controls="team-panel" aria-expanded="true">
-				${icon('m9 6 6 6-6 6')}
-				<span id="team-name"></span><span id="team-summary" role="status"></span>
-			</button>
-			<span id="team-git" class="team-badge" role="note" tabindex="0" aria-describedby="team-git-panel" hidden></span>
-			<button type="button" id="team-stop" title="Stop Team" aria-label="Stop Team" hidden><span class="square"></span></button>
-		</div>
-		<div id="team-progress" aria-hidden="true"></div>
-		<div id="team-panel">
-			<div id="team-stats"></div>
-			<div id="team-members" role="group" aria-label="Team sessions"></div>
-		</div>
-	</nav>
-	<div id="team-git-panel" role="tooltip" class="popover git-panel" hidden></div>
+	<button type="button" id="compare-answers" aria-controls="comparison" aria-expanded="false" hidden>${compareIcon}<span>Compare answers</span></button>
+	<section id="comparison" aria-label="Compare answers" hidden>
+		<p id="compare-question"></p>
+		<div id="answers"></div>
+	</section>
 	<main id="thread" hidden>
 		<section id="welcome" aria-label="New conversation">
 			<img src="${resource(media, 'orbit.svg')}" alt="">
@@ -68,9 +61,16 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		<header><h2 id="session-menu-title"></h2><button type="button" class="icon-button" id="history-close" aria-label="Close sessions" hidden>${icon('M6 6l12 12M18 6 6 18')}</button></header>
 		<input id="history-search" type="search" aria-label="Filter session history" placeholder="Find a session…" hidden>
 		<div id="session-choices" class="menu-choices"></div>
+		<label id="session-location" hidden>
+			${gitIcon}
+			<select id="isolation" aria-label="Working folder for the new session">
+				<option value="shared">Current folder</option>
+				<option value="changes">Worktree with local changes</option>
+				<option value="head">Worktree from HEAD</option>
+			</select>
+		</label>
 		<p id="history-status" role="status"></p>
 		<button id="history-settings" class="agent-settings-link" type="button" hidden>Open agent settings</button>
-		<button id="team-settings" class="agent-settings-link" type="button" hidden>Set Up Orchestrators</button>
 		<p id="no-matches" hidden>No sessions found.</p>
 	</section>
 	<div id="agent-drop" hidden><span>Drop to add to agent</span></div>
@@ -103,6 +103,17 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		</section>
 		<section id="suggestions" class="popover menu-choices" role="listbox" aria-label="Composer suggestions" hidden></section>
 		<form aria-label="Message composer">
+			<div id="compare-draft" class="draft-extra" hidden>
+				<button id="recipients" type="button" aria-haspopup="dialog"></button>
+				<button type="button" class="icon-button" aria-label="Cancel comparison">${close}</button>
+			</div>
+			<div id="transfer-draft" class="draft-extra" hidden>
+				<details>
+					<summary></summary>
+					<textarea aria-label="Context to send" spellcheck="false"></textarea>
+				</details>
+				<button type="button" class="icon-button" aria-label="Remove context">${close}</button>
+			</div>
 			<div id="attached-images" class="image-strip" role="group" aria-label="Attached images" hidden></div>
 			<div class="composer-text">
 				<div id="input" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-label="Chat message" aria-controls="suggestions" aria-autocomplete="list" aria-placeholder="${placeholder}"></div>
@@ -122,9 +133,17 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		</form>
 		<section id="git-panel" class="popover git-panel" role="tooltip" hidden>
 			<div id="git-details"></div>
-			<div id="git-actions" class="setup-actions" hidden>
-				<button type="button" id="git-refresh">Refresh</button>
-				<button type="button" id="git-init" hidden>Initialize Repository…</button>
+			<div id="git-actions" hidden>
+				<div id="worktree-actions" class="menu-choices" hidden>
+					<button type="button" data-tree="diff">View Changes</button>
+					<button type="button" data-tree="open">Open Worktree</button>
+					<button type="button" data-tree="apply">Apply Changes</button>
+					<button type="button" data-tree="discard">Discard Worktree…</button>
+				</div>
+				<div class="setup-actions">
+					<button type="button" id="git-refresh">Refresh</button>
+					<button type="button" id="git-init" hidden>Initialize Repository…</button>
+				</div>
 			</div>
 		</section>
 		<section id="context-panel" class="popover menu-choices" aria-labelledby="context-title" hidden>
@@ -134,6 +153,11 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 			<button type="button" data-add="folder">${icon('M3 7V5h6l2 2h10v12H3z')}<span>Folder</span></button>
 			<button type="button" data-add="mention">${icon('M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1')}<span>Mentions</span></button>
 			<button type="button" data-add="command">${icon('M4 4h16v16H4z M14.5 7.5l-5 9')}<span>Commands</span></button>
+			<div class="session-links">
+				${agentAction('review', 'Review with', icon('M10 17a7 7 0 1 1 0-14 7 7 0 0 1 0 14Zm5-2 6 6M7 10l2 2 4-4'))}
+				${agentAction('continue', 'Continue with', icon('M3 17v-2a6 6 0 0 1 6-6h11m-5-5 5 5-5 5'))}
+				${agentAction('compare', 'Compare answers', compareIcon)}
+			</div>
 			<div class="session-links">
 				<button type="button" id="session-tools" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${icon('M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0')}<span>Session actions</span>${icon('m9 6 6 6-6 6')}</button>
 				<button type="button" id="plugin-tools" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${icon('M3 3h7v7H3zM14 14h7v7h-7zM3 14h7v7H3zM17.5 3v7M14 6.5h7')}<span>Plugins</span>${icon('m9 6 6 6-6 6')}</button>
@@ -160,7 +184,7 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 	<script src="${resource(scripts, 'composer.js')}"></script>
 	<script src="${resource(scripts, 'transcriptView.js')}"></script>
 	<script src="${resource(scripts, 'sessionMenu.js')}"></script>
-	<script src="${resource(scripts, 'team.js')}"></script>
+	<script src="${resource(scripts, 'agents.js')}"></script>
 	<script src="${resource(scripts, 'decisions.js')}"></script>
 	<script src="${resource(scripts, 'chat.js')}"></script>
 </body></html>`;

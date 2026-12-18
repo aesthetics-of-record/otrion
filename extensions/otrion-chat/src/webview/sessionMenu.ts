@@ -1,6 +1,7 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
 const chatPaths = {
+	compare: 'M2 4h6v12H2z M12 4h6v12h-6z',
 	check: 'm3.5 10 4 4 9-9',
 	close: 'm5 5 10 10M5 15 15 5',
 	back: 'm11.5 4-6 6 6 6',
@@ -38,6 +39,7 @@ function createSessionTools() {
 	const trigger = element<HTMLButtonElement>('session-tools');
 	const panel = element('session-actions');
 	const plugins = element<HTMLButtonElement>('plugin-tools');
+	const agentActions = Array.from(contextPanel.querySelectorAll<HTMLButtonElement>('[data-agent-action]'));
 	let active = trigger;
 	let menuKey = '';
 	let installed: InstalledEntry[] | undefined;
@@ -308,13 +310,17 @@ function createSessionTools() {
 		}
 		if (active === plugins) { browse(); } else { home(); }
 	}
-	for (const entry of [trigger, plugins]) {
+	for (const entry of [trigger, plugins, ...agentActions]) {
 		entry.addEventListener('click', () => {
 			showPanel();
 			active = entry;
 			panel.hidden = false;
 			active.setAttribute('aria-expanded', 'true');
-			submit();
+			if (!entry.dataset.agentAction) { submit(); return; }
+			page(entry.textContent!);
+			pending = crypto.randomUUID();
+			panel.append(chatLabel('p', 'Checking agents…'));
+			post({ type: 'listAgents', request: pending });
 		});
 	}
 	review.addEventListener('click', () => {
@@ -348,6 +354,12 @@ function createSessionTools() {
 	});
 	return {
 		close,
+		agents(id: string, items: AgentChoice[]) {
+			if (panel.hidden || pending !== id || !active.dataset.agentAction) { return; }
+			pending = '';
+			page(active.textContent!);
+			renderAgentChoices(panel, active.dataset.agentAction, items, () => close());
+		},
 		installed(key: string, entries: InstalledEntry[], message?: string) {
 			if (panel.hidden || key !== menuKey) { return; }
 			installed = entries;
@@ -355,11 +367,14 @@ function createSessionTools() {
 			renderInstalled?.();
 		},
 		update(agent?: string) {
-			for (const entry of [trigger, plugins]) {
-				entry.disabled = !trusted || !allowed || busy || metadata.configuring || !request.hidden;
-				entry.title = busy ? 'Available after the reply finishes' : '';
+			for (const entry of [trigger, plugins, ...agentActions]) {
+				const action = entry.dataset.agentAction;
+				const reason = metadata.worktree || action === 'review' || action === 'compare' ? worktreeBlock : '';
+				entry.disabled = !!reason || !trusted || !allowed || busy || !!metadata.activeChildren || metadata.configuring || !request.hidden || !!metadata.locked;
+				entry.hidden = (action === 'continue' || action === 'review') && !transcriptRows.length;
+				entry.title = reason || (busy || metadata.activeChildren ? 'Available after the reply finishes' : '');
 			}
-			if (busy || !agent || !allowed || !trusted || !request.hidden) { close(); }
+			if (busy || !agent || !allowed || !trusted || metadata.locked || !request.hidden || active.disabled) { close(); }
 			review.hidden = request.hidden || visible;
 		},
 		result(data: { request: string; model?: MenuData; key: string; error?: string }) {
@@ -406,10 +421,10 @@ function createWorkspaceControls() {
 	}
 	return {
 		render(data: SessionMetadata) {
-			const workspace = data.folders ?? [];
+			const workspace = data.worktree ? [] : data.folders ?? [];
 			// A session resumed from history may work outside the workspace.
 			const folders = !data.cwd || workspace.some(folder => folder.path === data.cwd) ? workspace
-				: [{ path: data.cwd, name: data.workspace ?? data.cwd }, ...workspace];
+				: [{ path: data.cwd, name: data.worktree ? 'Worktree · ' + data.workspace : data.workspace ?? data.cwd }, ...workspace];
 			const signature = JSON.stringify([data.cwd, folders]);
 			if (rendered !== signature) {
 				rendered = signature;

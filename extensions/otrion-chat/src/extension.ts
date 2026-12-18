@@ -2,10 +2,9 @@
 
 import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import { agents, agentLocation, AgentStore, allowed, isAgent, type AgentId } from './agents';
 import { agentIds, retiredAgents } from './agentCatalog';
-import { knownReasoningLevels } from './agentOptions';
 import { SessionHistory } from './history';
 import { registerUsageStatus } from './usageStatus';
 import { registerSettings } from './settings';
@@ -14,23 +13,14 @@ import { createSession, inSessionWorkspace, workspaceDirectory, type SessionNoti
 import { cachedGitState, gitState, type GitState } from './gitState';
 import { BackgroundAgents } from './backgroundAgents';
 import type { AgentTransport } from './agentTransport';
-import { firstPrompt, lineFragment, mentionName, type ChatMessage, type MessagePart } from './transcript';
-import { TranscriptStore } from './transcriptStore';
+import { firstPrompt, lineFragment, mentionName, type MessagePart } from './transcript';
+import { TranscriptStore, restoreRecords, type StoredRecord } from './transcriptStore';
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
-import { describeRoles, memberFiles, memberRoles, orchestratorsKey, readOrchestrators, reportState, TeamHub, type Orchestrator } from './orchestration';
-import { TeamServer } from './teamServer';
-import { TeamWorkspace } from './teamWorkspace';
-
-/** A session as kept in workspace state. Its transcript lives in the transcript store. */
-interface StoredRecord extends Omit<SessionRecord, 'messages'> {
-	/** Always empty. Older versions stored the whole transcript here. */
-	messages?: ChatMessage[];
-	/** The number of transcript rows in the transcript store. */
-	rows?: number;
-	/** The first line of the first prompt, so unloaded sessions keep their titles. */
-	preview?: string;
-}
+import { transferDraft } from './chatTransfer';
+import { comparisonAnswer, comparisonTargets, ComparisonChanges } from './comparison';
+import { SessionWorktrees } from './sessionWorktree';
+import { discardWorktree } from './worktrees';
 
 let flushTranscripts: (() => Promise<unknown>) | undefined;
 let parkSessions: (() => Promise<unknown>) | undefined;
@@ -96,7 +86,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const records = new Map<string, SessionRecord>();
 	let legacy = false;
 	let retired = false;
-	for (const { messages, rows, preview, ...stored } of saved?.records ?? []) {
+	for (const { messages, rows, preview, ...stored } of restoreRecords(saved?.records ?? [])) {
 		// Cursor sessions continue in Grok Build. Sessions of other retired agents cannot be reopened.
 		const agent: string = stored.agent;
 		if (isRetired(agent)) { retired = true; }
@@ -123,15 +113,8 @@ export function activate(context: vscode.ExtensionContext) {
 	const tabs = new Map<string, ReturnType<typeof createSession>>();
 	const editors = new Map<string, vscode.WebviewPanel>();
 	const drafts = new Map<string, unknown[]>();
-	/** The sessions a conductor delegated to, oldest first. */
-	const membersOf = (conductor: string) => [...records.values()].filter(record => record.member?.parent === conductor);
-	/** The session a team is shown under: the conductor's, or the session itself outside a team. */
-	const teamRoot = (id: string) => records.get(id)?.member?.parent ?? id;
-	/** A session and the members of its team that work for it. */
-	const teamIds = (id: string) => [id, ...membersOf(id).map(member => member.id)];
-	const isBusy = (id: string) => teamIds(id).some(member => tabs.get(member)?.busy || records.get(member)?.member?.pending);
-	// Members are reached through their conductor's tab.
-	const sideIds = () => [...tabs.keys()].filter(id => !editors.has(id) && !records.get(id)?.member);
+	const isBusy = (id: string) => !!tabs.get(id)?.busy;
+	const sideIds = () => [...tabs.keys()].filter(id => !editors.has(id));
 	const isSaved = (id: string) => !drafts.get(id)?.length && !records.get(id)?.queue?.length && !isBusy(id);
 	let active = '';
 	let setupTab: string | undefined;
@@ -142,6 +125,7 @@ export function activate(context: vscode.ExtensionContext) {
 	let view: vscode.WebviewView | undefined;
 	let header = '';
 	let pendingMenu: { menu: 'new' | 'history'; home: boolean } | undefined;
+	let newProject: { tabId: string; path: string; kind: GitState['kind'] } | undefined;
 	let ready = false;
 	let restoreDrafts = true;
 
@@ -170,7 +154,7 @@ export function activate(context: vscode.ExtensionContext) {
 
 	async function agentChoices() {
 		const adapters = await Promise.all(agentIds.map(async id => ({
-			id, installed: !!await store.launch(id), enabled: allowed(id)
+			id, installed: !!await store.launch(id).catch(() => undefined), enabled: allowed(id)
 		})));
 		return {
 			available: adapters.filter(adapter => adapter.installed && adapter.enabled),
@@ -201,20 +185,36 @@ export function activate(context: vscode.ExtensionContext) {
 		const request = pendingMenu;
 		const current = view;
 		const { menu, home } = request;
-		const available = menu === 'new' ? (await agentChoices()).available.map(({ id }) => id) : [];
+		const tabId = active;
+		const project = menu === 'new' && vscode.workspace.isTrusted && vscode.workspace.workspaceFolders?.length
+			? records.get(active)?.worktree?.project ?? tabs.get(active)?.cwd ?? await workspaceDirectory(context).catch(() => undefined) : undefined;
+		const [available, git] = await Promise.all([
+			menu === 'new' ? agentChoices().then(result => result.available.map(({ id }) => id)) : [],
+			project && inSessionWorkspace(context, project) ? gitState(project, true) : undefined,
+		]);
 		if (pendingMenu !== request || view !== current) { return; }
 		pendingMenu = undefined;
+		if (tabId !== active) { return; }
 		if (menu === 'new' && !available.length) {
 			await vscode.commands.executeCommand('otrion.settings.open', 'agents');
 			return;
 		}
-		const teams = menu === 'new' ? orchestrators().map(team => {
-			const missing = new Set([team.conductor, ...team.workers ?? [team.worker], team.reviewer].flatMap(role => role && !available.includes(role.agent) ? [agents[role.agent].name] : []));
-			return { id: 'team:' + team.id, label: team.name, agent: team.conductor.agent, group: 'Orchestrators',
-				detail: missing.size ? 'Needs ' + [...missing].join(', ') : describeRoles(team), unavailable: missing.size > 0 };
-		}) : [];
-		const items = available.map(id => ({ id, label: agents[id].name, group: teams.length ? 'Agents' : undefined }));
-		void view.webview.postMessage({ type: 'sessionMenu', menu, items: [...items, ...teams], home });
+		const items = available.map(id => ({ id, label: agents[id].name }));
+		newProject = project && git ? { tabId, path: project, kind: git.kind } : undefined;
+		const fromWorktree = !!records.get(tabId)?.worktree;
+		const parallel = fromWorktree || [...tabs.values()].some(tab => tab.cwd === project && (tab.busy || tab.activeChildren));
+		void view.webview.postMessage({ type: 'sessionMenu', menu, items, home, fromWorktree, parallel,
+			project: git?.kind === 'repo' ? project : undefined, gitKind: git?.kind });
+	}
+
+	/** The project can get its first commit or lose its repository while the picker is open. */
+	async function refreshSessionLocation() {
+		const shown = newProject;
+		if (!shown || shown.tabId !== active || !view?.visible) { return; }
+		const kind = vscode.workspace.isTrusted && inSessionWorkspace(context, shown.path) ? (await gitState(shown.path, true)).kind : 'none';
+		if (newProject !== shown || shown.tabId !== active || kind === shown.kind) { return; }
+		shown.kind = kind;
+		void view.webview.postMessage({ type: 'sessionLocation', project: kind === 'repo' ? shown.path : undefined, gitKind: kind });
 	}
 
 	/** Selections waiting for the chat view to load before they join the composer. */
@@ -263,11 +263,12 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 
 	function sessionName(record: SessionRecord) {
-		return record.localTitle || record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || record.team?.name || agents[record.agent].name + ' Session';
+		const name = record.localTitle || record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
+		return record.worktree ? vscode.l10n.t('{0} · Worktree', name) : name;
 	}
 	function title(record: SessionRecord) {
 		const name = sessionName(record);
-		return teamIds(record.id).some(id => tabs.get(id)?.awaitingInput) ? vscode.l10n.t('Needs input · {0}', name) : name;
+		return tabs.get(record.id)?.awaitingInput ? vscode.l10n.t('Needs input · {0}', name) : name;
 	}
 	/** Asks the workbench to tell the user about a session while they look elsewhere. */
 	function notify(record: SessionRecord, notice: SessionNotice, detail?: string) {
@@ -306,19 +307,18 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 	/** New tabs use their current folder until the agent records a working directory. */
 	function historyDirectory(record: SessionRecord) {
-		const cwd = record.cwd ?? tabs.get(record.id)?.cwd;
+		const cwd = record.worktree?.project ?? record.cwd ?? tabs.get(record.id)?.cwd;
 		return inSessionWorkspace(context, cwd) ? cwd : undefined;
 	}
 	function historyItems(source: SessionHistory) {
 		const known = new Map([...records.values()].filter(record => record.remoteId).map(record => [record.agent + '/' + record.remoteId, record]));
-		// The sessions of team members open from their conductor's session.
-		const items = [...source.entries].filter(([id, info]) => enabledAgents.has(info.agent) && !known.get(id)?.member).map(([id, info]) => ({
-			id, label: known.get(id)?.localTitle || info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
+		const items = [...source.entries].filter(([, info]) => enabledAgents.has(info.agent)).map(([id, info]) => ({
+			id, label: known.get(id)?.worktree ? title(known.get(id)!) : known.get(id)?.localTitle || info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
 			cwd: info.cwd, updatedAt: known.get(id)?.pendingFirstPrompt ? undefined : known.get(id)?.updatedAt ?? info.updatedAt, active: known.get(id)?.id === active
 		}));
 		if (vscode.workspace.isTrusted) {
 			for (const record of records.values()) {
-				if (record.member || !enabledAgents.has(record.agent) || (!tabs.has(record.id) && !hasTranscript(record))
+				if (!enabledAgents.has(record.agent) || (!tabs.has(record.id) && !record.worktree && !hasTranscript(record))
 					|| (record.remoteId && source.entries.has(record.agent + '/' + record.remoteId))) { continue; }
 				const cwd = historyDirectory(record);
 				if (!cwd) { continue; }
@@ -330,40 +330,44 @@ export function activate(context: vscode.ExtensionContext) {
 		return items;
 	}
 
-	const publishedTeams = new Map<string, string>();
-	const workspaces = new TeamWorkspace(records, membersOf, id => !!tabs.get(id)?.busy, id => tabs.get(id)?.suspend());
-	const gitViews = new WeakMap<vscode.Webview, { id: string; cwd: string; git?: GitState; canInit?: boolean }>();
+	const workspaces = new SessionWorktrees(project => !!vscode.workspace.workspaceFolders?.length && inSessionWorkspace(context, project), records,
+		id => tabs.get(id), id => !!drafts.get(id)?.length);
+	const gitViews = new WeakMap<vscode.Webview, { id: string; cwd: string; git?: GitState; canInit?: boolean; canIsolate?: boolean }>();
 	const gitTarget = (id: string) => editors.get(id) ?? (id === active ? view : undefined);
 	/** A session can change folder or be replaced while Git or the command registry is responding. */
 	async function refreshGit(id: string, refresh = false) {
 		const target = gitTarget(id);
 		const cwd = tabs.get(id)?.cwd;
 		if (!target?.visible || !cwd || !vscode.workspace.isTrusted) { return; }
+		const checkout = records.get(id)?.worktree;
+		// A discarded chat can still show other answers in the same project.
+		const folder = checkout?.state === 'discarded' ? checkout.project : cwd;
 		const webview = target.webview;
 		const previous = gitViews.get(webview);
 		const same = previous?.id === id && previous.cwd === cwd;
-		if (!refresh && same && previous.git === cachedGitState(cwd)) { return; }
+		if (!refresh && same && previous.git === cachedGitState(folder)) { return; }
 		const request = same ? { ...previous } : { id, cwd };
 		gitViews.set(webview, request);
-		const parent = records.get(teamRoot(id))?.cwd;
 		let git: GitState;
 		try {
 			if (!records.get(id)?.cwd && !vscode.workspace.workspaceFolders?.length) { await workspaceDirectory(context); }
-			[git] = await Promise.all([gitState(cwd, refresh || !same), parent && parent !== cwd ? gitState(parent, refresh) : undefined]);
+			git = await gitState(folder, refresh || !same);
 		} catch {
 			git = { kind: 'unavailable', reason: 'The working folder is unavailable.' };
 		}
-		const canInit = git.kind === 'none' && await vscode.commands.getCommands(true).then(commands => commands.includes('git.init'), () => false);
+		const canIsolate = git.kind === 'repo' && !!vscode.workspace.workspaceFolders?.length
+			&& inSessionWorkspace(context, checkout?.project ?? cwd)
+			&& (!checkout || checkout.project === folder || (await gitState(checkout.project, refresh)).kind === 'repo');
+		const canInit = !checkout && git.kind === 'none' && await vscode.commands.getCommands(true).then(commands => commands.includes('git.init'), () => false);
 		if (gitViews.get(webview) !== request || gitTarget(id) !== target || tabs.get(id)?.cwd !== cwd) { return; }
-		gitViews.set(webview, { id, cwd, git, canInit });
-		if (!same || previous.canInit !== canInit || JSON.stringify(previous.git) !== JSON.stringify(git)) {
-			void webview.postMessage({ type: 'gitState', tabId: id, cwd, git, canInit });
+		gitViews.set(webview, { id, cwd, git, canInit, canIsolate });
+		if (!same || previous.canInit !== canInit || previous.canIsolate !== canIsolate || JSON.stringify(previous.git) !== JSON.stringify(git)) {
+			void webview.postMessage({ type: 'gitState', tabId: id, cwd, git, canInit, canIsolate });
 		}
-		publishTeams();
 	}
 	async function initializeGit(webview: vscode.Webview, id: string) {
 		const shown = gitViews.get(webview);
-		if (!shown?.canInit || shown.id !== id || !vscode.workspace.isTrusted || tabs.get(id)?.cwd !== shown.cwd) { return; }
+		if (!shown?.canInit || records.get(id)?.worktree || shown.id !== id || !vscode.workspace.isTrusted || tabs.get(id)?.cwd !== shown.cwd) { return; }
 		try {
 			if ((await gitState(shown.cwd, true)).kind === 'none' && gitTarget(id)?.webview === webview && tabs.get(id)?.cwd === shown.cwd) {
 				await vscode.commands.executeCommand('git.init');
@@ -379,6 +383,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const visible = [...editors].filter(([, panel]) => panel.visible).map(([id]) => id);
 		if (view?.visible && active) { visible.push(active); }
 		for (const id of visible) { void refreshGit(id, true); }
+		void refreshSessionLocation();
 		if (visible.length) { gitPoll ??= setInterval(refreshGitViews, 10_000); }
 		else { clearInterval(gitPoll); gitPoll = undefined; }
 	}
@@ -387,66 +392,8 @@ export function activate(context: vscode.ExtensionContext) {
 	context.subscriptions.push(watcher, watcher.onDidCreate(refreshGitViews), watcher.onDidDelete(refreshGitViews),
 		watcher.onDidChange(refreshGitViews), vscode.window.onDidChangeWindowState(state => { if (state.focused) { refreshGitViews(); } }),
 		{ dispose: () => clearInterval(gitPoll) });
-	// Count overlapping turns once. Time waiting in the task queue is not agent runtime.
-	function updateClock(root: SessionRecord) {
-		const running = teamIds(root.id).some(id => tabs.get(id)?.busy);
-		const clock = root.teamClock ??= { elapsed: 0 };
-		if (running) { clock.started ??= Date.now(); }
-		else if (clock.started !== undefined) {
-			clock.elapsed += Math.max(0, Date.now() - clock.started);
-			delete clock.started;
-		}
-	}
-	/** What the bar above a team's sessions shows: the conductor and its members, with what each is doing. */
-	function teamView(id: string) {
-		const root = records.get(teamRoot(id));
-		if (!root?.team) { return undefined; }
-		const tasks = membersOf(root.id);
-		const { held } = reportState(tasks.map(record => record.member!));
-		const entry = (record: SessionRecord) => {
-			const tab = tabs.get(record.id);
-			const task = record.member;
-			const files = task && memberFiles(task);
-			const state = tab?.busy ? tab.awaitingInput ? 'input' : 'working' : task?.state ?? 'idle';
-			return { id: record.id, role: task?.role ?? 'conductor', agent: record.agent, state,
-				title: task ? sessionName(record) : 'Conductor', detail: agents[record.agent].name,
-				name: task?.name, profile: task?.profile, files, dependsOn: task?.dependsOn,
-				batch: task?.batch, report: task?.report, held: task && held.has(task), readOnly: task?.role === 'worker' && task.files?.length === 0,
-				reviewOf: task?.reviewOf, workspaceOf: task?.workspaceOf,
-				activity: tab?.activity, reason: task?.reason || (state === 'failed' ? task?.result?.slice(0, 240) : task?.conflict),
-				attempt: task?.attempt, supersededBy: task?.supersededBy, applied: task?.applied, unavailable: workspaces.unavailable(record),
-				isolated: task?.isolated, worktree: task?.worktree?.cwd, canDiff: workspaces.canDiff(record),
-				canRetry: !!task?.task && !task.supersededBy && ['failed', 'interrupted', 'stopped'].includes(state),
-				startedAt: task?.startedAt, elapsedMs: task?.elapsedMs, tokens: record.tokens, contextTokens: record.contextTokens };
-		};
-		const members = [entry(root), ...tasks.map(entry)];
-		const profiles = (root.team.workers ?? [root.team.worker]).map(role =>
-			[agents[role.agent].name, role.model, role.description].filter(Boolean).join(' · '));
-		const sum = (key: 'tokens' | 'contextTokens') => members.some(row => row[key] !== undefined)
-			? members.reduce((total, row) => total + (row[key] ?? 0), 0) : undefined;
-		const cwd = root.cwd ?? tabs.get(root.id)?.cwd;
-		return { name: root.team.name, members, profiles, cwd, git: cwd ? cachedGitState(cwd) : undefined,
-			...root.teamClock, tokens: sum('tokens'), contextTokens: sum('contextTokens') };
-	}
-	function publishTeams() {
-		const shown: [string, vscode.Webview | undefined, string][] = [['', view?.webview, active]];
-		for (const [id, panel] of editors) { shown.push([id, panel.webview, id]); }
-		for (const [key, webview, id] of shown) {
-			const team = id ? teamView(id) : undefined;
-			const serialized = JSON.stringify([id, team]);
-			if (!webview || publishedTeams.get(key) === serialized) { continue; }
-			publishedTeams.set(key, serialized);
-			void webview.postMessage({ type: 'team', tabId: id, team });
-		}
-	}
 	function save() {
-		if (resumed) {
-			for (const record of records.values()) {
-				if (record.team && (tabs.has(record.id) || record.teamClock?.started !== undefined)) { updateClock(record); }
-			}
-		}
 		publishSidebar?.();
-		publishTeams();
 		if (!migration) { void context.workspaceState.update(key, { records: [...records.values()].map(stored), tabs: sideIds(), active }); }
 		for (const [id, panel] of editors) {
 			const name = title(records.get(id)!);
@@ -454,66 +401,46 @@ export function activate(context: vscode.ExtensionContext) {
 			const icon = editorIcon(id);
 			if (panel.iconPath !== icon) { panel.iconPath = icon; }
 		}
-		const shownTab = teamRoot(active);
-		const strip = sideIds().map(id => ({ id, title: title(records.get(id)!), agent: agents[records.get(id)!.agent].name, logo: tabLogos.get(records.get(id)!.agent), active: id === shownTab, saved: isSaved(id), busy: isBusy(id) }));
+		const strip = sideIds().map(id => ({ id, title: title(records.get(id)!), agent: agents[records.get(id)!.agent].name, logo: tabLogos.get(records.get(id)!.agent), active: id === active, saved: isSaved(id), busy: isBusy(id) }));
 		const serialized = JSON.stringify(strip);
 		if (serialized !== header) {
 			header = serialized;
 			void vscode.commands.executeCommand('setContext', 'otrion.chat.tabs', strip);
 		}
 	}
-	const orchestrators = () => readOrchestrators(context.globalState.get(orchestratorsKey));
-	const hub = new TeamHub({
-		reasoningLevels: () => knownReasoningLevels(context),
-		team: id => records.get(id)?.team,
-		member: id => records.get(id)?.member,
-		members: id => membersOf(id).map(record => ({ id: record.id, title: sessionName(record), member: record.member! })),
-		gitState: conductor => workspaces.gitState(conductor),
-		changes: (id, includeDiff) => workspaces.changes(id, includeDiff),
-		add(conductor, member, setup, name) {
-			const record: SessionRecord = { id: randomUUID(), agent: setup.agent, pendingFirstPrompt: true, messages: [], member, localTitle: name,
-				setup: { model: setup.model, mode: setup.mode, reasoning: member.reasoning }, cwd: records.get(conductor)?.cwd };
-			mount(record);
-			return record.id;
-		},
-		async prompt(id, text, shouldStart) {
-			const record = records.get(id);
-			if (!record || !isAgent(record.agent)) { return 'Its session is gone.'; }
-			if (!allowed(record.agent)) { return agents[record.agent].name + ' is not enabled.'; }
-			if (!vscode.workspace.isTrusted) { return 'The workspace is not trusted.'; }
-			await load(record);
-			if (shouldStart && !shouldStart()) { return 'Assignment cancelled.'; }
-			if (record.member) { await workspaces.prepare(record); }
-			if (shouldStart && !shouldStart()) { return 'Assignment cancelled.'; }
-			if (records.get(id) !== record) { return 'Its session is gone.'; }
-			if (record.member && !tabs.has(record.member.parent)) { return 'The team was closed.'; }
-			if (!tabs.has(id)) { mount(record); }
-			const tab = tabs.get(id)!;
-			if (tab.busy) { return 'It is busy.'; }
-			void tab.send([{ type: 'text', text }]);
-			return undefined;
-		},
-		stop: id => tabs.get(id)?.stop(),
-		steer: async (id, text) => tabs.get(id)?.steerTeam(text) ?? false,
-		needsApply: id => {
-			const task = records.get(id)?.member;
-			return !!task?.worktree && !task.applied;
-		},
-		busy: id => !!tabs.get(id)?.busy,
-		waiting: id => !!tabs.get(id)?.awaitingInput,
-		changed: () => save(),
-	});
-	const teamServer = new TeamServer(join(context.globalStorageUri.fsPath, 'team'), async (session, tool, input) => {
-		if (!vscode.workspace.isTrusted || !tabs.has(session)) { throw new Error('This team session is unavailable.'); }
-		return hub.call(session, tool, input);
-	});
-	context.subscriptions.push(hub, teamServer);
+	// Only send answer text to a view while its comparison is open.
+	const comparing = new WeakMap<vscode.Webview, string>();
+	const changes = new ComparisonChanges();
+	function comparisonPeers(group: string) {
+		return [...records.values()].filter(record => record.comparison === group && allowed(record.agent) && historyDirectory(record));
+	}
+	function publishComparison(group: string) {
+		if (!vscode.workspace.isTrusted) { return; }
+		const targets = [...editors].map(([id, panel]) => ({ id, web: panel.webview }));
+		if (view) { targets.push({ id: active, web: view.webview }); }
+		const visible = targets.filter(({ web, id }) => comparing.get(web) === id && records.get(id)?.comparison === group);
+		if (!visible.length) { return; }
+		const answers = comparisonPeers(group).map(record => {
+			const session = tabs.get(record.id);
+			const busy = !!(session?.busy || session?.activeChildren || session?.configuring || session?.awaitingInput);
+			return comparisonAnswer(record, session, changes.read(record, busy, () => publishComparison(group)));
+		});
+		for (const { web, id } of visible) { void web.postMessage({ type: 'answers', tabId: id, answers }); }
+	}
+
 	function mount(record: SessionRecord, running?: { transport: AgentTransport; state: string }) {
 		records.set(record.id, record);
 		const controller = createSession(context, store, record, message => {
 			if (tabs.get(record.id) !== controller) { return; }
+			// A failed comparison can restore a draft in a tab whose webview is showing a different chat.
+			if (message.type === 'restoreDraft' && Array.isArray(message.parts) && !drafts.get(record.id)?.length) {
+				drafts.set(record.id, message.parts);
+			}
 			if (message.type === 'metadata' || message.type === 'state') { refreshUsage(); }
-			if (record.member && message.type === 'transcript') { publishTeams(); }
+			if (record.comparison && (message.type === 'transcript' || message.type === 'state')) {
+				if (controller.busy || controller.activeChildren) { changes.invalidate(record); }
+				publishComparison(record.comparison);
+			}
 			const panel = editors.get(record.id);
 			if (panel) { void panel.webview.postMessage(message); }
 			else if (active === record.id || message.type === 'restoreDraft') { void view?.webview.postMessage(message); }
@@ -524,22 +451,9 @@ export function activate(context: vscode.ExtensionContext) {
 		}, {
 			launcher: () => background.launcher(),
 			label: () => agents[record.agent].name + ' · ' + sessionName(record),
-			notify: (notice, detail) => {
-				// A member's work goes to its conductor, and a conductor is done when its team is.
-				if (record.member && (notice === 'finished' || notice === 'failed')) { return; }
-				if (notice === 'finished' && membersOf(record.id).some(member => member.member!.pending)) { return; }
-				notify(record, notice, detail);
-			},
+			notify: (notice, detail) => notify(record, notice, detail),
 			unavailable: () => workspaces.unavailable(record),
-			observeEdit: path => hub.observeEdit(record.id, path),
-			tools: async () => {
-				if (!record.team && !record.member) { return []; }
-				if (record.member) { await workspaces.validate(record); }
-				return [await teamServer.tools(record.id, record.team ? memberRoles(record.team) : [], hub.instructions(record.id))];
-			},
-			turnEnded: end => hub.turnEnded(record.id, end),
-			continueMember: reply => hub.continueMember(record.id, reply),
-			inWorktree: () => !!record.member && record.cwd !== records.get(record.member.parent)?.cwd,
+			validateFolder: () => workspaces.validate(record),
 		});
 		tabs.set(record.id, controller);
 		if (running) { controller.adopt(running.transport, running.state); }
@@ -564,27 +478,17 @@ export function activate(context: vscode.ExtensionContext) {
 				running.transport.kill();
 				continue;
 			}
+			if (record.worktree && (workspaces.unavailable(record) || !await workspaces.validate(record).then(() => true, () => false))) {
+				running.transport.kill();
+				continue;
+			}
 			unloaded.delete(key);
 			mount(record, running);
 		}
 	}
 	let resumed = false;
-	const resuming = resumeParked().catch(error => console.error('Could not resume background sessions', error)).then(async () => {
+	const resuming = resumeParked().catch(error => console.error('Could not resume background sessions', error)).then(() => {
 		resumed = true;
-		// A member whose agent did not survive the last window stopped in the middle of its task.
-		for (const record of records.values()) {
-			if (record.member?.state === 'working' && !tabs.get(record.id)?.busy) { hub.interrupt(record.id); }
-		}
-		for (const record of records.values()) {
-			if (!record.team) { continue; }
-			if (!isBusy(record.id) && record.teamClock) { delete record.teamClock.started; }
-			if (vscode.workspace.isTrusted && (tabs.has(record.id) || savedTabs.includes(record.id)) &&
-				(record.team.delivery || record.team.inbox?.length || membersOf(record.id).some(({ member }) =>
-					member && (member.queuedPrompt || member.pending || (!member.reported && !member.supersededBy && member.state !== 'stopped'))))) {
-				if (!tabs.has(record.id)) { await load(record); if (!tabs.has(record.id)) { mount(record); } }
-				hub.resume(record.id);
-			}
-		}
 		if (!active && saved && tabs.has(saved.active) && !editors.has(saved.active)) { open(saved.active); }
 		else if (tabs.size) { save(); }
 	});
@@ -611,6 +515,7 @@ export function activate(context: vscode.ExtensionContext) {
 			record.updatedAt = (sidebar.entries.get(key) ?? history.entries.get(key) ?? recent.entries.get(key))?.updatedAt;
 		}
 		recent.dispose();
+		if (active !== id && view) { comparing.delete(view.webview); newProject = undefined; }
 		active = id;
 		tabs.get(id)!.select();
 		refreshGitViews();
@@ -624,24 +529,101 @@ export function activate(context: vscode.ExtensionContext) {
 			mount(record);
 		}
 		record.updatedAt ??= info.updatedAt;
-		record.pendingFirstPrompt = false;
-		record.cwd = info.cwd;
+		if (!record.worktree) {
+			record.pendingFirstPrompt = false;
+			record.cwd = info.cwd;
+		}
 		record.title = info.title;
 		open(record.id);
 	}
 
-	function add(agent: AgentId) {
-		const record = { id: randomUUID(), agent, pendingFirstPrompt: true, messages: [] };
+	function newChat(agent: AgentId, cwd?: string, worktree?: SessionRecord['worktree']): SessionRecord {
+		return { id: randomUUID(), agent, cwd, worktree, pendingFirstPrompt: true, messages: [] };
+	}
+
+	function add(agent: AgentId, cwd?: string) {
+		const record = newChat(agent, cwd);
 		mount(record);
 		open(record.id);
 	}
-	function addTeam({ id: _id, ...team }: Orchestrator) {
-		const { conductor } = team;
-		const record: SessionRecord = { id: randomUUID(), agent: conductor.agent, pendingFirstPrompt: true, messages: [],
-			team, setup: { model: conductor.model, mode: conductor.mode } };
+
+	async function startIsolated(agent: AgentId, project: string, includeChanges: boolean) {
+		const prepared = await workspaces.prepare(project, { count: 1, includeChanges }, () => allowed(agent));
+		if (!prepared) { return; }
+		const [checkout] = prepared;
+		const record = newChat(agent, checkout.tree.cwd, checkout);
 		mount(record);
 		open(record.id);
 	}
+
+	const starting = new Set<string>();
+	/** Only an explicit handoff shares files. A comparison always starts fresh, even in an empty chat. */
+	async function startChats(source: SessionRecord, web: vscode.Webview, ids: unknown, action: unknown, input?: unknown[]) {
+		const session = tabs.get(source.id);
+		const cwd = session?.cwd;
+		const project = source.worktree?.project ?? cwd;
+		const current = () => !!session && tabs.get(source.id) === session && gitTarget(source.id)?.webview === web
+			&& !session.busy && !session.activeChildren && !session.awaitingInput && !session.configuring && session.cwd === cwd
+			&& vscode.workspace.isTrusted && allowed(source.agent) && !workspaces.unavailable(source);
+		if (!cwd || !project || !current()) { throw new Error(vscode.l10n.t('Wait for the current chat to finish.')); }
+		if (!historyDirectory(source)) { throw new Error(vscode.l10n.t('Open the original project to use this chat.')); }
+		const available = (await agentChoices()).available.map(agent => agent.id);
+		await workspaces.validate(source);
+		if (!current()) { return; }
+		const missing = vscode.l10n.t('Choose installed and enabled agents.');
+		const options = { includeChanges: true, parent: source.worktree?.tree };
+		if (action === 'review' || action === 'continue') {
+			if (!isAgent(ids) || ids === source.agent || !available.includes(ids)) { throw new Error(missing); }
+			const valid = () => current() && allowed(ids);
+			const checkout = action === 'review' ? (await workspaces.prepare(project, { ...options, count: 1 }, valid))?.[0] : source.worktree;
+			if (action === 'review' && !checkout) { return; }
+			let parts: Awaited<ReturnType<typeof transferDraft>> | undefined;
+			try {
+				const draft = await transferDraft(source, cwd, action, checkout?.tree);
+				if (!valid()) { return; }
+				parts = draft;
+			} finally {
+				if (!parts && action === 'review' && checkout) { await discardWorktree(checkout.tree); }
+			}
+			const target = newChat(ids, checkout?.tree.cwd ?? cwd, checkout);
+			const topic = source.localTitle || source.title || firstPrompt(source.messages) || agents[source.agent].name;
+			target.title = action === 'review' ? vscode.l10n.t('Review · {0}', topic) : vscode.l10n.t('Continue · {0}', topic);
+			drafts.set(target.id, [...parts]);
+			mount(target);
+			open(target.id);
+			await vscode.commands.executeCommand('otrion.chat.focus');
+			if (active === target.id) {
+				void view?.webview.postMessage({ type: 'restoreDraft', tabId: target.id, parts, focus: true });
+			}
+			return;
+		}
+		if (action !== 'compare' || !Array.isArray(input) || !input.length) { return; }
+		const targets = comparisonTargets(ids, available);
+		if (targets.length < 2 || !targets.every(allowed)) { throw new Error(missing); }
+		const prepared = await workspaces.prepare(project, { ...options, count: targets.length }, () => current() && targets.every(allowed));
+		if (!prepared) { return; }
+		const comparison = randomUUID();
+		const chats = targets.map((agent, index) => {
+			const checkout = prepared[index];
+			const record = newChat(agent, checkout.tree.cwd, checkout);
+			record.comparison = comparison;
+			mount(record);
+			return record;
+		});
+		drafts.delete(source.id);
+		void web.postMessage({ type: 'comparisonSent', tabId: source.id });
+		const editor = editors.has(source.id);
+		// Replace an unused starter tab without ever reusing its connection to the original folder.
+		if (!editor && source.pendingFirstPrompt && !source.worktree && !source.messages.length && !source.resources && !source.comparison) {
+			disposeSession(source.id);
+		}
+		for (const chat of chats) { void tabs.get(chat.id)!.send(input); }
+		const first = chats[0];
+		open(first.id);
+		if (editor) { await vscode.commands.executeCommand('otrion.chat.focus'); }
+		void gitTarget(first.id)?.webview.postMessage({ type: 'showComparison', tabId: first.id });
+	}
+
 	/** Forgets a session and what was kept for it. */
 	function remove(id: string) {
 		tabs.get(id)?.dispose();
@@ -650,7 +632,6 @@ export function activate(context: vscode.ExtensionContext) {
 		records.delete(id);
 		unloaded.delete(id);
 		transcripts.update(id, []);
-		teamServer.forget(id);
 	}
 	function disposeSession(id: string, keepRecord = false) {
 		tabs.get(id)?.dispose();
@@ -659,16 +640,12 @@ export function activate(context: vscode.ExtensionContext) {
 		drafts.delete(id);
 		const record = records.get(id);
 		if (!record) { return; }
-		if (!keepRecord && !record.messages.length) {
+		if (!keepRecord && !record.worktree && !record.messages.length) {
 			records.delete(id);
 			transcripts.update(id, []);
 		} else {
 			unload(record);
 		}
-	}
-	/** Stops a member's session with its team. One that is not running keeps its stored transcript as it is. */
-	function closeMember(id: string) {
-		if (tabs.has(id)) { disposeSession(id, true); }
 	}
 	function showRemaining() {
 		const next = sideIds().at(-1);
@@ -680,15 +657,11 @@ export function activate(context: vscode.ExtensionContext) {
 		if (index < 0) { return; }
 		const targets = mode === 'others' ? ids.filter(other => other !== id) : mode === 'right' ? ids.slice(index + 1)
 			: mode === 'saved' ? ids.filter(isSaved) : mode === 'all' ? ids : [id];
-		const shown = teamRoot(active);
 		for (const target of targets) {
-			// A team closes with its conductor.
-			if (records.get(target)?.team) { hub.stopTeam(target); }
-			for (const member of membersOf(target)) { closeMember(member.id); }
 			disposeSession(target);
 			void view?.webview.postMessage({ type: 'forgetDraft', tabId: target });
 		}
-		if (targets.includes(shown)) { showRemaining(); } else { save(); }
+		if (targets.includes(active)) { showRemaining(); } else { save(); }
 	}
 	function bindWebview(webview: vscode.Webview, editorId?: string) {
 		webview.options = { enableScripts: true, localResourceRoots: [media, scripts] };
@@ -696,15 +669,14 @@ export function activate(context: vscode.ExtensionContext) {
 			const current = editorId ?? active;
 			const tab = tabs.get(current);
 			if (message?.type === 'ready') {
-				publishedTeams.delete(editorId ?? '');
 				gitViews.delete(webview);
+				comparing.delete(webview);
 				const initial = message.drafts ?? {};
 				if (editorId) {
 					const movedDraft = drafts.get(editorId);
 					if (!movedDraft && Array.isArray(initial[editorId])) { drafts.set(editorId, initial[editorId]); }
 					tab?.select();
 					refreshGitViews();
-					publishTeams();
 					if (movedDraft?.length) { void webview.postMessage({ type: 'restoreDraft', tabId: editorId, parts: movedDraft }); }
 					return;
 				}
@@ -725,7 +697,11 @@ export function activate(context: vscode.ExtensionContext) {
 						});
 					}
 				}
-				if (tab) { tab.resync(); void presentMenu(); } else { void empty().then(presentMenu); }
+				if (tab) {
+					tab.resync();
+					if (drafts.get(current)?.length) { void webview.postMessage({ type: 'restoreDraft', tabId: current, parts: drafts.get(current) }); }
+					void presentMenu();
+				} else { void empty().then(presentMenu); }
 				refreshGitViews();
 				presentComposer();
 				return;
@@ -743,39 +719,16 @@ export function activate(context: vscode.ExtensionContext) {
 				return;
 			}
 			if (message?.tabId !== current && !(message?.type === 'listHistory' && message.sidebar && !editorId)) { return; }
+			if (!editorId && message.type === 'endNewSession') { newProject = undefined; return; }
 			if (!editorId && message.type === 'newSession') {
-				const team = orchestrators().find(entry => 'team:' + entry.id === message.id);
-				if (isAgent(message.id)) { add(message.id); }
-				else if (team && [team.conductor, ...team.workers ?? [team.worker], team.reviewer].every(role => !role || allowed(role.agent)) && vscode.workspace.isTrusted) { addTeam(team); }
-				else if (team) { void vscode.commands.executeCommand('otrion.settings.open', 'agents'); }
-				return;
-			}
-			if (message.type === 'openTeamSession') {
-				// The bar of a team moves between its conductor and its members.
-				if (typeof message.id === 'string' && records.has(message.id) && teamRoot(message.id) === teamRoot(current)) {
-					open(message.id);
-					if (editorId && !editors.has(message.id)) { void vscode.commands.executeCommand('otrion.chat.focus'); }
-				}
-				return;
-			}
-			if (message.type === 'stopTeam') {
-				if (records.get(teamRoot(current))?.team) { hub.stopTeam(teamRoot(current)); }
-				return;
-			}
-			if (message.type === 'teamAction') {
-				const target = records.get(message.id);
-				if (!vscode.workspace.isTrusted || !target?.member || target.member.parent !== teamRoot(current)) { return; }
-				const root = target.member.parent;
-				const run = async () => {
-					if (message.action === 'stop') { hub.stopMember(target.id); }
-					else if (message.action === 'retry' || message.action === 'reassign') {
-						await hub.retry(target.id, message.action === 'reassign' ? message.profile : undefined);
-					} else {
-						await workspaces.action(target, message.action);
-						if (tabs.has(root) && (message.action === 'apply' || message.action === 'discard')) { hub.resume(root); }
+				if (!isAgent(message.id) || !allowed(message.id)) { return; }
+				const project = newProject?.tabId === current && inSessionWorkspace(context, newProject.path) ? newProject : undefined;
+				newProject = undefined;
+				if (message.isolation === 'head' || message.isolation === 'changes') {
+					if (project?.kind === 'repo') {
+						void startIsolated(message.id, project.path, message.isolation === 'changes').catch(error => vscode.window.showErrorMessage(error.message));
 					}
-				};
-				void run().catch(error => vscode.window.showErrorMessage(error.message)).finally(save);
+				} else { add(message.id, project?.path); }
 				return;
 			}
 			if (!editorId && message.type === 'chooseAgent') { void requestMenu('new', !active); return; }
@@ -804,13 +757,61 @@ export function activate(context: vscode.ExtensionContext) {
 				return;
 			}
 			if (message.type === 'settings') {
-				const target = isAgent(message.target) || message.target === 'agents' || message.target === 'orchestrators' ? message.target : records.get(current)?.agent ?? 'agents';
+				const target = isAgent(message.target) || message.target === 'agents' ? message.target : records.get(current)?.agent ?? 'agents';
 				setupTab = tab && target === records.get(current)?.agent ? current : undefined;
 				void vscode.commands.executeCommand('otrion.settings.open', target);
 				return;
 			}
 			if (!tab) { return; }
 			switch (message?.type) {
+				case 'listAgents':
+					void agentChoices().then(({ available }) => webview.postMessage({ type: 'agents', tabId: current, request: message.request,
+						items: available.map(({ id }) => ({ id, label: agents[id].name })) }));
+					break;
+				case 'startChats':
+					if (starting.has(current)) { break; }
+					starting.add(current);
+					void startChats(records.get(current)!, webview, message.agents, message.action, message.parts)
+						.catch(error => vscode.window.showErrorMessage(error.message))
+						.finally(() => {
+							starting.delete(current);
+							void refreshGit(current, true);
+							void webview.postMessage({ type: 'startChatsDone', tabId: current });
+						});
+					break;
+				case 'comparison': {
+					const group = records.get(current)?.comparison;
+					if (!message.open || !group || !vscode.workspace.isTrusted) { comparing.delete(webview); break; }
+					comparing.set(webview, current);
+					const peers = comparisonPeers(group);
+					for (const peer of peers) { changes.invalidate(peer); }
+					void Promise.all(peers.map(load)).then(() => publishComparison(group));
+					break;
+				}
+				case 'openAnswer': {
+					const peer = records.get(message.id);
+					if (peer?.comparison && peer.comparison === records.get(current)?.comparison && vscode.workspace.isTrusted && allowed(peer.agent) && historyDirectory(peer)) {
+						open(peer.id);
+						if (editorId && !editors.has(peer.id)) { void vscode.commands.executeCommand('otrion.chat.focus'); }
+					}
+					break;
+				}
+				case 'worktree': {
+					const source = records.get(current)!;
+					const target = message.id ? records.get(message.id) : source;
+					if (!target) { break; }
+					const visible = () => gitTarget(current)?.webview === webview && allowed(target.agent)
+						&& (target === source || (!!source.comparison && target.comparison === source.comparison && comparing.get(webview) === current));
+					if (!visible()) { break; }
+					void workspaces.action(target, message.action, visible)
+						.catch(error => vscode.window.showErrorMessage(error.message)).finally(() => {
+							save();
+							refreshGitViews();
+							changes.invalidate(target);
+							if (target.comparison) { publishComparison(target.comparison); }
+						});
+					break;
+				}
 				case 'refreshGit': void refreshGit(current, true); break;
 				case 'initGit': void initializeGit(webview, current); break;
 				case 'agentAnswer':
@@ -827,15 +828,10 @@ export function activate(context: vscode.ExtensionContext) {
 					break;
 				case 'sessionActions': {
 					const record = records.get(current)!;
-					if (message.item?.action === 'delete' && (record.team || record.member)) {
-						const owner = teamRoot(current);
-						const reason = record.member ? 'Team tasks stay with their conductor. Delete the team session to remove them.'
-							: isBusy(owner) ? 'Stop the team before deleting this session.'
-							: membersOf(owner).some(other => other.member?.worktree) ? 'Review and discard the remaining worktrees before deleting this team.' : undefined;
-						if (reason) {
-							void webview.postMessage({ type: 'sessionActionResult', tabId: current, request: message.request, error: reason });
-							break;
-						}
+					if (message.item?.action === 'delete' && record.worktree && record.worktree.state !== 'discarded') {
+						void webview.postMessage({ type: 'sessionActionResult', tabId: current, request: message.request,
+							error: vscode.l10n.t('Discard the worktree from the Git menu before deleting this chat.') });
+						break;
 					}
 					void tab.manage(message.request, message.item, () => isSaved(current), change => {
 						if (tabs.get(current) !== tab) { return; }
@@ -848,21 +844,17 @@ export function activate(context: vscode.ExtensionContext) {
 						}
 						if (change.action === 'fork') {
 							const fork: SessionRecord = { id: randomUUID(), agent: record.agent, remoteId: change.id, cwd: record.cwd,
-								updatedAt: new Date().toISOString(), messages: [], resources: record.resources };
+								updatedAt: new Date().toISOString(), messages: [], resources: record.resources, worktree: record.worktree };
 							mount(fork);
 							open(fork.id);
 							if (editorId) { void vscode.commands.executeCommand('otrion.chat.focus'); }
 						} else if (change.action === 'delete') {
-							const conductor = record.member?.parent;
-							const shown = teamRoot(active) === current;
-							// The agents of a team's members keep their own conversations. Here they go with the conductor's.
-							for (const member of membersOf(current)) { remove(member.id); }
+							const shown = active === current;
 							editors.get(current)?.dispose();
 							editors.delete(current);
 							remove(current);
 							void view?.webview.postMessage({ type: 'forgetDraft', tabId: current });
-							if (shown && conductor && records.has(conductor)) { open(conductor); }
-							else if (shown) { showRemaining(); }
+							if (shown) { showRemaining(); }
 						}
 						save();
 						void view?.webview.postMessage({ type: 'dismissHistory' });
@@ -1051,10 +1043,7 @@ export function activate(context: vscode.ExtensionContext) {
 				if (editors.get(id) !== panel) { return; }
 				editors.delete(id);
 				refreshGitViews();
-				publishedTeams.delete(id);
-				const shown = teamRoot(active) === id;
-				if (record.team) { hub.stopTeam(id); }
-				for (const member of membersOf(id)) { closeMember(member.id); }
+				const shown = active === id;
 				disposeSession(id, true);
 				if (shown) { showRemaining(); } else { save(); }
 			});

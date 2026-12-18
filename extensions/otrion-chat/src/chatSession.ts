@@ -4,18 +4,17 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as vscode from 'vscode';
-import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, type PromptResult, type SessionResources, type SessionUpdate } from './acp';
+import { AcpClient, AuthenticationRequired, type ParkedAgent, type PromptPart, type PromptResult, type SessionUpdate } from './acp';
 import type { AgentLauncher, AgentTransport } from './agentTransport';
 import { agents, agentLocation, AgentStore, allowed, type AgentId } from './agents';
 import { readSessionOptions, type SessionOption } from './sessionOptions';
-import { conductorBrief, inlineBrief, plainPrompt, workspaceBrief, type TeamMember, type TeamSetup, type TurnEnd } from './orchestration';
-import { gitState } from './gitState';
-import { knownReasoningLevels, rememberAgentOptions } from './agentOptions';
-import { applyTranscriptUpdate, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
+import { applyTranscriptUpdate, contextText, endActivity, hasActiveSubagents, restoreContexts, lineFragment, mentionedLines, mentionName, type ChatMessage, type MessagePart } from './transcript';
 import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
 import { installedTools } from './agentPlugins';
 import { sessionActions, sessionMenuModel, resolveResources, type SessionAction, type SessionAccess, type SessionChange } from './sessionActions';
 import { reviewEdit } from './editReview';
+import type { SessionWorktree } from './sessionWorktree';
+import { worktreeFile } from './worktrees';
 
 class AgentSetupError extends Error {}
 
@@ -95,16 +94,9 @@ export interface SessionRecord {
 	ordinal?: number;
 	cwd?: string;
 	title?: string;
-	/** Set on a conductor's session: the team it leads. */
-	team?: TeamSetup;
-	/** Set on the session of a team member: its place in the team. */
-	member?: TeamMember;
-	/** Sum of reported turn usage and most recent context occupancy, kept separate. */
-	tokens?: number;
-	contextTokens?: number;
-	teamClock?: { elapsed: number; started?: number };
-	/** Initial team options, including the reasoning level chosen for this task. */
-	setup?: { model?: string; mode?: string; reasoning?: string };
+	worktree?: SessionWorktree;
+	/** The first question was sent to multiple independent chats. */
+	comparison?: string;
 }
 
 /** Local folders of the VS Code workspace, in workspace order. A session works in one of them. */
@@ -129,17 +121,8 @@ export interface SessionHost {
 	/** How other windows name this session. */
 	label?(): string;
 	notify?(notice: SessionNotice, detail?: string): void;
-	/** MCP servers the window itself provides to this session, such as the team tools of a conductor. */
-	tools?(): Promise<NonNullable<SessionResources['mcpServers']>>;
-	/** A turn is over and no queued message follows it. */
-	turnEnded?(end: TurnEnd): void;
-	/** Preserve the member's reply and get the rules for a queued user follow-up. */
-	continueMember?(reply: string): string;
-	/** Reviewers can share another member's worktree. */
-	inWorktree?(): boolean;
-	/** A queued task must not connect before it has a working directory. */
 	unavailable?(): string | undefined;
-	observeEdit?(path: string): void;
+	validateFolder?(): Promise<void>;
 }
 
 /** The part of a running session that only its window knew. */
@@ -217,8 +200,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	function rememberOptions() {
 		if (!options.length) { return; }
 		saveSessionOptions();
-		// What a team role is set up with says nothing about how the user starts their own chats.
-		if (record.team || record.member) { return; }
 		return context.globalState.update(preferenceKey, record.options);
 	}
 
@@ -226,10 +207,15 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		return typeof option.current === 'boolean' ? typeof value === 'boolean' : option.choices.some(choice => choice.value === value);
 	}
 
+	function activeChildren() {
+		return !!client && !client.closed && hasActiveSubagents(messages);
+	}
+
 	function metadata() {
 		return { decision: client?.requests.current, options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
-			folders: workspaceFolders(), canMove: movable(),
-			workspace: record.cwd ? basename(record.cwd) : defaultFolder()?.name, cwd: sessionDirectory() };
+			folders: workspaceFolders(), canMove: movable(), locked: host.unavailable?.(), activeChildren: activeChildren(),
+			worktree: record.worktree && (record.worktree.state ?? 'active'),
+			workspace: record.worktree ? basename(record.worktree.project) : record.cwd ? basename(record.cwd) : defaultFolder()?.name, cwd: sessionDirectory() };
 	}
 
 	function sessionDirectory() {
@@ -241,7 +227,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	/** Agents keep a conversation under one working directory, so a session can only change folder before its first prompt. */
 	function movable() {
-		return !record.member && !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
+		return !record.worktree && !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
 	}
 
 	function setFolder(path: unknown) {
@@ -293,7 +279,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		void emit({ type: 'state', tabId: record.id, transcript, rowCount: messages.length, queue: queue.map(({ id, label }) => ({ id, label })),
 			deliveryError: queue.some(item => item.uncertain) ? 'Delivery was not confirmed. Check the conversation before sending again.' : undefined,
 			canSteer: !!(turn?.prompting && !turn.cancelled && client?.supportsSteering && !steering), steering: !!steering,
-			status, connectionIssue, location: agentLocation(), busy: !!turn, activity: turn?.activity, selected, agentName: agents[selected].name,
+			status, connectionIssue, comparison: !!record.comparison, location: agentLocation(), busy: !!turn, activity: turn?.activity, selected, agentName: agents[selected].name,
 			allowed: allowed(selected), trusted: vscode.workspace.isTrusted, ...metadata() });
 	}
 
@@ -311,8 +297,14 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (update.childId || update.sessionUpdate === 'subagent_update') {
 			const index = applyTranscriptUpdate(messages, name, update);
 			if (index !== undefined) {
+				if (turn?.prompting && !turn.cancelled) {
+					turn.activity = hasActiveSubagents(messages) ? 'Running subagents' : 'Working';
+				}
 				publishRow(index);
-				if (!turn) { changed(); }
+				if (!turn) {
+					changed();
+					if (update.sessionUpdate === 'subagent_update') { publishMetadata(); }
+				}
 			}
 		} else if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
 			commands = update.availableCommands.filter(command => typeof command?.name === 'string');
@@ -320,10 +312,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		} else if (update.sessionUpdate === 'config_option_update') {
 			options = readSessionOptions(update.configOptions);
 			publishMetadata();
-		} else if (update.sessionUpdate === 'usage_update') {
-			if ((record.team || record.member) && Number.isSafeInteger(update.used) && update.used! >= 0) {
-				record.contextTokens = update.used;
-			}
 		} else {
 			const backgroundTool = update.sessionUpdate === 'tool_call_update' && update.toolCallId
 				&& messages.some(row => row.toolCallId === update.toolCallId);
@@ -334,20 +322,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				const row = messages[index];
 				if (turn?.prompting && !turn.cancelled && index >= turn.start) {
 					turn.activity = activityForRow(row) ?? turn.activity;
-					if (record.member && record.cwd && row.kind === 'tool' && host.observeEdit) {
-						const paths = row.toolKind === 'edit' ? row.locations?.map(item => item.path) ?? [] : [];
-						if (Array.isArray(update.content)) {
-							for (const entry of update.content) {
-								if (entry.type === 'diff' && typeof entry.path === 'string') { paths.push(entry.path); }
-							}
-						}
-						for (const path of paths) {
-							const file = relative(record.cwd, resolve(record.cwd, path));
-							if (file && !isAbsolute(file) && file !== '..' && !file.startsWith('..' + sep)) {
-								host.observeEdit(file.split(sep).join('/'));
-							}
-						}
-					}
 				}
 				publishRow(index);
 				if (!turn && (update._meta?.terminal_exit || update.status || row.kind === 'notice')) { changed(); }
@@ -374,7 +348,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				onUpdate(name, update);
 			},
 			close() {
-				if (!disposed && current()) { publishMetadata(); }
+				if (disposed || !current()) { return; }
+				if (!turn && hasActiveSubagents(messages)) {
+					endActivities(0, false);
+					snapshot();
+				} else { publishMetadata(); }
 			},
 			request(receipt?: string) {
 				if (disposed || !current()) { return; }
@@ -402,6 +380,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	async function connect(id: AgentId, pendingMessage?: ChatMessage) {
 		const unavailable = host.unavailable?.();
 		if (unavailable) { throw new Error(unavailable); }
+		await host.validateFolder?.();
 		if (client && !client.closed && authRevision === connectedRevision) { return client; }
 		const revision = authRevision;
 		disconnect();
@@ -410,8 +389,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const launch = await store.launch(id);
 		const command = launch && await store.sessionCommand(id, launch);
 		const launcher = command && await host.launcher?.();
-		const tools = command ? await host.tools?.() ?? [] : [];
-		if (disposed || turn?.cancelled || !allowed(id) || !vscode.workspace.isTrusted) {
+		if (disposed || turn?.cancelled || host.unavailable?.() || !allowed(id) || !vscode.workspace.isTrusted) {
 			throw new Error('Agent session cancelled.');
 		}
 		if (!command) {
@@ -427,19 +405,16 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		connectedRevision = revision;
 		try {
 			const isNew = !previousId;
-			const resources = resolveResources(record.resources);
-			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId, { ...resources, mcpServers: [...resources.mcpServers ?? [], ...tools] });
+			record.remoteId = await session.initialize(cwd, context.extension.packageJSON.version, previousId, resolveResources(record.resources));
 			record.pendingFirstPrompt = isNew;
 			record.cwd = cwd;
 			const preferences = record.options ?? (isNew ? context.globalState.get<Record<string, string | boolean>>(preferenceKey, {}) : {});
 			const loadedOptions = options.slice();
-			void rememberAgentOptions(context, id, loadedOptions);
 			for (const kind of ['mode', 'model', 'reasoning', 'fast'] as const) {
 				// Switching models can change the available reasoning and fast-mode choices.
 				const option = options.find(item => item.kind === kind);
 				if (!option) { continue; }
-				const role = isNew && kind !== 'fast' ? record.setup?.[kind] : undefined;
-				const candidates = previousId && kind === 'model' ? [record.pendingModel, record.recordedModel, preferences[option.id]] : [role, preferences[option.id]];
+				const candidates = previousId && kind === 'model' ? [record.pendingModel, record.recordedModel, preferences[option.id]] : [preferences[option.id]];
 				candidates.push(loadedOptions.find(item => item.id === option.id)?.current);
 				const saved = candidates.find(value => supports(option, value));
 				if (saved !== undefined && saved !== option.current) {
@@ -448,6 +423,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				}
 			}
 			if (loading.rows?.length) {
+				restoreContexts(messages, loading.rows);
 				messages.length = 0;
 				for (const message of loading.rows) { messages.push(message); }
 				if (pendingMessage) { messages.push(pendingMessage); }
@@ -465,7 +441,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	let menu: { key: string; state: string; servers?: AgentServer[] } | undefined;
 	async function manage(request: string, item: SessionAction | undefined, canDelete: () => boolean, apply: (change: SessionChange) => void, includeServers = false) {
 		const reply = (data: object) => emit({ type: 'sessionActionResult', tabId: record.id, request, ...data });
-		if (messages.some(row => row.kind === 'subagent' && (row.status === 'in_progress' || row.status === 'requires_action')) && client && !client.closed) {
+		if (client && !client.closed && hasActiveSubagents(messages)) {
 			reply({ error: 'Wait for running subagents before changing this session.' });
 			return;
 		}
@@ -542,7 +518,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function configure(change?: { id: string; value: unknown; request?: number }, folder?: string) {
-		if (turn || !allowed(selected) || !vscode.workspace.isTrusted) {
+		if (turn || host.unavailable?.() || !allowed(selected) || !vscode.workspace.isTrusted) {
 			acknowledge(change);
 			snapshot();
 			return Promise.resolve();
@@ -653,18 +629,22 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const parts: PromptPart[] = [];
 		const images: NonNullable<ChatMessage['artifacts']> = [];
 		const mentions: MessagePart[] = [];
+		let context: ChatMessage['context'];
 		for (const part of input) {
-			if (part?.type === 'text' && typeof part.text === 'string') {
+			if (part?.type === 'context' && typeof part.text === 'string' && part.text.trim() && typeof part.label === 'string') {
+				context = { type: 'context', label: part.label, text: part.text };
+			} else if (part?.type === 'text' && typeof part.text === 'string') {
 				parts.push({ type: 'text', text: part.text });
 				mentions.push({ type: 'text', text: part.text });
 			} else if (part?.type === 'image' && typeof part.data === 'string' && part.data.length > 0 && part.data.length <= 5592408 && /^image\/(png|jpeg|webp|gif)$/.test(part.mimeType)) {
 				parts.push({ type: 'image', mimeType: part.mimeType, data: part.data });
 				images.push({ label: typeof part.name === 'string' && part.name ? part.name : 'Image', image: 'data:' + part.mimeType + ';base64,' + part.data });
 			} else if (part?.type === 'resource_link' && typeof part.uri === 'string' && part.uri.startsWith('file://')) {
-				const uri = vscode.Uri.parse(part.uri);
+				const path = vscode.Uri.parse(part.uri).fsPath;
+				const file = record.worktree ? worktreeFile(record.worktree.tree, record.worktree.project, path) : path;
 				const lines = mentionedLines(part.uri);
-				const link = { type: 'resource_link', uri: pathToFileURL(uri.fsPath).href + (lines ? '#' + lineFragment(...lines) : ''),
-					name: mentionName(basename(uri.fsPath) || uri.fsPath, lines) } as const;
+				const link = { type: 'resource_link', uri: pathToFileURL(file).href + (lines ? '#' + lineFragment(...lines) : ''),
+					name: mentionName(basename(file) || file, lines) } as const;
 				parts.push(link);
 				mentions.push({ ...link, folder: part.folder === true });
 			}
@@ -672,6 +652,10 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const text = parts.map(part => part.type === 'text' ? part.text : part.type === 'resource_link' ? '@' + part.name : '').join('');
 		if (!text.trim() && !images.length) { return; }
 		const pendingMessage: ChatMessage = { role: 'You', text };
+		if (context) {
+			pendingMessage.context = context;
+			parts.push({ type: 'text', text: contextText(context) });
+		}
 		if (mentions.some(part => part.type === 'resource_link')) { pendingMessage.parts = mentions; }
 		if (images.length) { pendingMessage.artifacts = images; }
 		return { parts, pendingMessage };
@@ -686,28 +670,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		if (!steering) { removeQueued(id); snapshot(); }
 	}
 
-	async function addWorkspaceBrief(parts: PromptPart[], message: ChatMessage) {
-		if ((!record.team && !record.member) || !record.cwd) { return; }
-		const git = await gitState(record.cwd, true);
-		const { status, brief } = workspaceBrief(record.cwd, git, record.team, !!record.member?.worktree || host.inWorktree?.());
-		const last = parts.at(-1);
-		const end = '\n</otrion-team-report>';
-		if (record.team && parts.length === 1 && last?.type === 'text' && last.text.startsWith('<otrion-team-report>') && last.text.endsWith(end)) {
-			// Keep the report wrapper outermost so both transcript renderers still fold it.
-			last.text = message.text = last.text.slice(0, -end.length) + brief + end;
-		} else {
-			parts.push({ type: 'text', text: brief });
-			message.text += brief;
-			message.parts?.push({ type: 'text', text: brief });
-		}
-		return status;
-	}
-
 	async function send(input: unknown, queuedId?: string) {
 		// Messages sent while an option change is applied use the new option.
 		while (configuring && !disposed) { await configuration; }
 		if (disposed) { return; }
-		if (!allowed(selected) || !vscode.workspace.isTrusted || !Array.isArray(input)) {
+		if (!allowed(selected) || !vscode.workspace.isTrusted || host.unavailable?.() || !Array.isArray(input)) {
 			snapshot();
 			return;
 		}
@@ -716,21 +683,13 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const { parts, pendingMessage } = prompt;
 		if (turn) {
 			if (!queuedId) {
-				const label = plainPrompt(pendingMessage.text).trim() || pendingMessage.artifacts?.map(image => image.label).join(', ') || 'Attachment';
+				const label = pendingMessage.text.trim() || pendingMessage.artifacts?.map(image => image.label).join(', ') || 'Attachment';
 				queue.push({ id: randomUUID(), input, label: label.slice(0, 250) });
 				snapshot();
 			}
 			return;
 		}
 		const id = selected;
-		// Restored deliveries already carry the report's own folded conductor reminder.
-		const brief = record.team && !record.team.briefed && !pendingMessage.text.startsWith('<otrion-team-report>')
-			? inlineBrief(id, conductorBrief(record.team, knownReasoningLevels(context))) : undefined;
-		if (brief) {
-			parts.push({ type: 'text', text: brief });
-			pendingMessage.text += brief;
-			pendingMessage.parts?.push({ type: 'text', text: brief });
-		}
 		let advance = false;
 		let outcome: 'finished' | 'failed' | undefined;
 		let failure: string | undefined;
@@ -743,7 +702,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		snapshot();
 		try {
 			const session = await connect(id, pendingMessage);
-			if (active.cancelled || !allowed(id)) { return; }
 			active.start = messages.length;
 			if (!session.supportsImages && parts.some(part => part.type === 'image')) {
 				if (messages.at(-1) === pendingMessage) { messages.pop(); }
@@ -751,23 +709,17 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				if (!queuedId) { emit({ type: 'restoreDraft', tabId: record.id, parts: input }); }
 				return;
 			}
-			const gitStatus = await addWorkspaceBrief(parts, pendingMessage);
-			if (active.cancelled || disposed || !allowed(id) || !vscode.workspace.isTrusted) { return; }
-			if (gitStatus) { dirtyRows.add(messages.lastIndexOf(pendingMessage)); }
+			const content = await withSelections(parts, session.supportsEmbeddedContext);
+			if (active.cancelled || disposed || !allowed(id) || !vscode.workspace.isTrusted || host.unavailable?.()) { return; }
 			record.pendingFirstPrompt = false;
-			if (record.team) {
-				record.team.lastGitStatus = gitStatus;
-				record.team.briefed = true;
-				record.team.batch = (record.team.batch ?? 0) + 1;
-			}
 			if (queuedId) { removeQueued(queuedId); }
 			record.updatedAt = new Date().toISOString();
 			active.prompting = true;
 			active.activity = 'Working';
 			void rememberOptions();
 			snapshot();
-			advance = turnResult(await session.prompt(await withSelections(parts, session.supportsEmbeddedContext)));
-			outcome = advance || !(record.team || record.member) ? 'finished' : 'failed';
+			advance = turnResult(await session.prompt(content));
+			outcome = 'finished';
 		} catch (error) {
 			disconnect();
 			outcome = 'failed';
@@ -788,11 +740,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	/** Records how the agent ended a turn. Returns whether the next queued message may follow. */
 	function turnResult(result: PromptResult | undefined) {
-		if ((record.team || record.member) && result?.usage) {
-			const { totalTokens, inputTokens, outputTokens } = result.usage;
-			const count = totalTokens ?? (inputTokens !== undefined && outputTokens !== undefined ? inputTokens + outputTokens : undefined);
-			if (count !== undefined && Number.isSafeInteger(count) && count >= 0) { record.tokens = (record.tokens ?? 0) + count; }
-		}
 		const ended = result?.stopReason === 'end_turn';
 		if (ended) {
 			delete record.recordedModel;
@@ -803,17 +750,17 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		return ended;
 	}
 
+	function endActivities(start: number, cancelled: boolean) {
+		for (let index = start; index < messages.length; index++) {
+			if (endActivity(messages[index], cancelled)) { dirtyRows.add(index); }
+		}
+	}
+
 	/** Ends a turn, then sends the next queued message or tells the user how the turn went. */
 	async function closeTurn(active: Turn, advance: boolean, outcome?: 'finished' | 'failed', failure?: string) {
 		clearTimeout(active.timer);
 		if (active.cancelled || !client || client.closed) {
-			for (let index = active.start; index < messages.length; index++) {
-				const row = messages[index];
-				if ((row.kind === 'tool' || row.kind === 'subagent') && (row.status === 'pending' || row.status === 'in_progress')) {
-					row.status = active.cancelled ? 'cancelled' : 'ended';
-					dirtyRows.add(index);
-				}
-			}
+			endActivities(!client || client.closed ? 0 : active.start, active.cancelled);
 		}
 		if (active.cancelled) {
 			status = 'Stopped.';
@@ -822,14 +769,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		await steering;
 		turn = undefined;
 		snapshot();
-		const reply = messages.slice(active.start).findLast(row => !row.kind && row.role !== 'You' && row.role !== 'Connection')?.text;
 		if (advance && !active.cancelled && queue.length && !queue[0].uncertain) {
 			const { input, id } = queue[0];
-			const context = record.member && !disposed && host.continueMember?.(reply ?? '');
-			await send(context ? [...input, { type: 'text', text: context }] : input, id);
+			await send(input, id);
 		} else if (!disposed) {
 			if (outcome && !active.cancelled) { host.notify?.(outcome, failure); }
-			host.turnEnded?.({ cancelled: active.cancelled, finished: outcome === 'finished', reply, note: failure ?? status });
 		}
 	}
 
@@ -847,7 +791,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				status = '';
 			}
 		} finally {
-			await closeTurn(active, advance, failure === undefined && (advance || !(record.team || record.member)) ? 'finished' : 'failed', failure);
+			await closeTurn(active, advance, failure === undefined ? 'finished' : 'failed', failure);
 		}
 	}
 
@@ -901,24 +845,11 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			const command = launch && await store.sessionCommand(selected, launch);
 			if (launch && command && client === session) { native = nativeCommand(launch, command); }
 		}).catch(() => undefined);
-		// The tools process of a conductor has to find this window.
-		void host.tools?.().catch(() => undefined);
 		// Announces a request that has been waiting since before this window opened.
 		on.request();
 	}
 
-	/** Use the same steering and handover protocol as a user's queued message. */
-	async function steerTeam(text: string): Promise<boolean> {
-		if (!turn?.prompting || turn.cancelled || !client?.supportsSteering || steering || disposed || configuring ||
-			!allowed(selected) || !vscode.workspace.isTrusted || host.unavailable?.()) { return false; }
-		const item: QueuedMessage = { id: randomUUID(), input: [{ type: 'text', text }], label: text.slice(0, 250) };
-		queue.push(item);
-		const injected = await sendQueued(item.id, true);
-		if (item.uncertain) { throw new Error('Delivery is uncertain. Check the conversation before sending again.'); }
-		return !!injected;
-	}
-
-	async function sendQueued(id: string, teamMessage = false) {
+	async function sendQueued(id: string) {
 		const item = queue.find(entry => entry.id === id);
 		if (!item || disposed || steering || configuring || !allowed(selected) || !vscode.workspace.isTrusted) { return; }
 		if (!turn) { await send(item.input, id); return; }
@@ -927,21 +858,14 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const prompt = preparePrompt(item.input);
 		if (!prompt) { return; }
 		steeringId = id;
-		let injected = false;
-		steering = addWorkspaceBrief(prompt.parts, prompt.pendingMessage).then(async gitStatus => {
+		steering = withSelections(prompt.parts, session.supportsEmbeddedContext).then(async parts => {
 			if (turn?.prompting && !turn.cancelled && !disposed && vscode.workspace.isTrusted && allowed(selected)) {
-				const outcome = await session.steer(await withSelections(prompt.parts, session.supportsEmbeddedContext));
+				const outcome = await session.steer(parts);
 				if (outcome === 'injected') {
-					injected = true;
-					if (record.team) { record.team.lastGitStatus = gitStatus; }
 					record.updatedAt = new Date().toISOString();
 					removeQueued(id);
 					messages.push(prompt.pendingMessage);
 				}
-			}
-			if (!injected && teamMessage) {
-				// The hub owns delivery on the next turn.
-				removeQueued(id);
 			}
 		}).catch(() => { item.uncertain = true; }).finally(() => {
 			steering = undefined;
@@ -950,7 +874,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		});
 		snapshot();
 		await steering;
-		return injected;
 	}
 
 	function stop() {
@@ -1030,6 +953,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		clearTimeout(flushTimer);
 		flushTimer = undefined;
 		if (turn) { turn.cancelled = true; clearTimeout(turn.timer); }
+		if (hasActiveSubagents(messages)) { endActivities(0, true); }
 		disconnect();
 	}
 	function resync() {
@@ -1049,7 +973,9 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	return { get connected() { return sessionReady && !!client && !client.closed && authRevision === connectedRevision; },
 		get cwd() { return sessionDirectory(); },
-		steerTeam, get activity() { return turn?.activity; },
+		get configuring() { return configuring; },
+		get activeChildren() { return activeChildren(); },
+		get status() { return status; },
 		get awaitingInput() { return !!client?.requests.current; },
 		retrySetup, manage, answer, invalidateAuth() { authRevision++; }, get busy() { return !!turn; }, select, snapshot, resync, send, sendQueued, discardQueued, openLink, openEdit, stop, configure, setFolder, attach, describeResources, findContext, suspend, park, adopt, dispose() { disposed = true; search?.cancel(); suspend(); } };
 }

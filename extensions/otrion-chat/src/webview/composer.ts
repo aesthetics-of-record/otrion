@@ -3,7 +3,10 @@
 type InlineResource = { type: 'resource_link'; uri: string; name: string; folder?: boolean };
 type InlineImage = { type: 'image'; name: string; mimeType: string; data: string };
 type DraftPart = { type: 'text'; text: string } | InlineResource | InlineImage;
-type Draft = string | DraftPart[];
+type AgentChoice = { id: string; label: string };
+type DraftContext = import('../transcript').PromptContext;
+type DraftTargets = { type: 'targets'; agents: AgentChoice[] };
+type Draft = string | (DraftPart | DraftContext | DraftTargets)[];
 
 let iconSequence = 0;
 function requestChipIcon(chip: HTMLElement) {

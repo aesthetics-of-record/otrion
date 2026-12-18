@@ -101,9 +101,9 @@ In a Remote SSH window, Otrion runs agents on the connected Windows, macOS, or L
 
 ## Chat in the right sidebar
 
-Open a trusted local folder and run `Otrion: Open Agent Chat` from the Command Palette. Choose **New Session** (+) in the title bar, then select an enabled agent. Opening a new chat connects to the enabled agent and loads its current mode and model into the composer. Open the model menu to choose a model, reasoning level or Fast mode from the options the agent advertises for this session. Select the mode button to change the session mode. Changing models refreshes the available options. Select the context ring to see the workspace and the most recent token usage reported by the agent. Press Enter to send or Shift+Enter for a new line. A session works in one workspace folder: the folder of the file in the active editor, or the first folder. In a window with several folders, the folder name beside the model opens the workspace list, where you can choose another folder until you send the first message. An empty window uses a folder in Otrion Chat’s local storage.
+Open a trusted local folder and run `Otrion: Open Agent Chat` from the Command Palette. Choose **New Session** (+) in the title bar, then select an enabled agent. Opening a new chat connects to the enabled agent and loads its current mode and model into the composer. Open the model menu to choose a model, reasoning level or Fast mode from the options the agent advertises for this session. Select the mode button to change the session mode. Changing models refreshes the available options. Press Enter to send or Shift+Enter for a new line. A session works in one workspace folder: the folder of the file in the active editor, or the first folder. In a window with several folders, the folder name beside the model opens the workspace list, where you can choose another folder until you send the first message. An empty window uses a folder in Otrion Chat’s local storage.
 
-Hover over the composer’s Git icon or focus it to see the branch (or detached commit), repository root and whether team tasks can use worktrees. A dot means the repository has no commits. A cross means the folder is outside a repository or Git is unavailable. The tooltip explains why. Select the icon to **Refresh** or, for a folder without a repository, choose **Initialize Repository…** when available.
+Hover over the composer’s Git icon or focus it to see the branch (or detached commit) and repository root. A dot means the repository has no commits. A cross means the folder is outside a repository or Git is unavailable. The tooltip explains why. Select the icon to **Refresh** or, for a folder without a repository, choose **Initialize Repository…** when available.
 
 When a workspace opens, the chat sidebar starts on its home screen. Previously open tabs with unsent drafts remain available and reconnect when selected. The home screen shows up to five recent conversations and a **New chat** button. Select a conversation to resume it, or choose an agent to start a new one.
 
@@ -140,7 +140,7 @@ Open **Otrion Settings → Agents → Compare agent features** to query enabled 
 
 These versions describe the tested installation. ACP capabilities can vary by release. An agent can approve or reject a tool internally according to its mode. To review individual operations, choose a mode that asks for approval. “Needs input” on a tab indicates a pending tool decision or form. Check the proposed action and its scope before choosing an option, especially one that applies to future calls. Stop cancels pending requests. Form answers go back to the requesting agent. Otrion does not persist the form itself. URL elicitations are not enabled.
 
-When the agent announces a child session, expand its **Subagent** row to follow messages, progress and tools. Child permissions appear in the parent chat with the child name. Other agents may only show ordinary tool calls. Agent-specific events, MCP acceptance and CLI fallbacks cannot all be verified by the initial handshake.
+When the agent announces a child session, expand its **Subagent** row to follow messages, progress and tools. Nested sessions appear inside their parent. Child permissions appear in the parent chat with the child name. Other agents may only show ordinary tool calls. Agent-specific events, MCP acceptance and CLI fallbacks cannot all be verified by the initial handshake.
 
 Fork leaves the original conversation in place. Codex releases its process first to avoid a writer conflict and reconnects when you return to the original tab. Grok's terminal fork requires the CLI account and a compatible session ID. Closing a tab keeps its saved conversation. Removing a conversation requires confirmation, including the working directory and agent session ID. The installed Codex v1 adapter archives the source. Other adapters or versions can permanently delete it. Otrion removes the workspace copy only after a successful response. Native deletion requires an exact UUID. Antigravity's isolated API key profile is excluded because its cleanup command cannot select that profile.
 
@@ -152,43 +152,29 @@ In the composer’s **+** menu, **Workspace** lists the folders of the window an
 - Claude Code checks server health when the list opens. The check can start approved local servers. If the adapter offers `/mcp`, open the plugin or standalone server in chat to insert a reconnect, enable or disable command into an empty composer. Review it before sending.
 - Antigravity and Grok Build can enable or disable their own servers after confirmation. This changes the CLI configuration outside Otrion. Grok’s **Detected** entries come from Grok plugins and workspace `.mcp.json` files. Manage those at their source. The Antigravity CLI cannot select the separate API key profile for these commands.
 
-### Orchestrators
+### Working with more than one agent
 
-Set up a team in **Otrion Settings → Orchestrators**. Choose the agent, model and permission mode for each role. Add up to eight worker profiles and briefly describe when to use each one. **Default** starts a role the way your own chats with that agent start. **Reload Options** refreshes the model and permission menus. A session keeps its original settings when you edit a preset.
+Use **+** in the composer to choose another installed, enabled agent. Each chat has its own model, permissions and conversation. Expand a **Subagent** row to follow a native subagent's progress, tools and replies when the agent reports them.
 
-| Role | What it does |
+| Action | What happens |
 | --- | --- |
-| Conductor | Talks to you, plans the work and hands tasks to the team. |
-| Worker | Carries out a task. Several workers can run at once. |
-| Reviewer | Checks finished work on request or after each worker finishes. Optional. Choose a read-only mode if supported. |
+| **Review with** | Opens a draft in a separate worktree with the latest exchange, reported edits and a diff when available. The draft asks for a review without edits. |
+| **Continue with** | Opens a draft in the same folder or worktree with the original request, recent conversation and edited paths. Long conversations are shortened. |
+| **Compare answers** | Starts with the current agent and one other selected. Choose **Done** and send the question. Each agent gets a fresh chat, the same attachments and its own worktree from one snapshot. |
 
-Choose the team under **New Session** (+). The sidebar header shows time, reported token usage or context occupancy, and outstanding decisions. Team time counts simultaneous turns once. Expand the header to see the task tree under the conductor. Reviews appear under the worker they check and dependent tasks under their first prerequisite. Badges show other dependencies, report batches and file scope.
+Review and handoff drafts stay local until you send them. Expand the attached context to inspect, edit or remove it. Otrion omits tool logs, internal reasoning and approval forms. Review diffs in a regular folder cover reported files against HEAD and can include earlier edits. If no paths were reported, the draft lists tracked changes when available. In a managed worktree the diff covers changes since creation.
 
-Select a task to read the conversation, answer requests or send a follow-up. Open **…** to inspect changes, retry a failed, stopped or interrupted task in a fresh session, or reassign it to another profile. Expand earlier attempts to read them. **Stop Team** clears pending work and stops active turns.
+Answers appear together as they arrive. Select an agent's name to answer a request or continue that chat. **Compare answers** returns to the original replies. The file count opens the current diff. **Apply** copies that agent's changes back after confirmation. The trash icon discards only the selected worktree after confirmation.
 
-Agents must accept local MCP programs. Claude Code reads role instructions from the `otrion-team` MCP server. Codex sees only about 247 characters of the first line, Antigravity ignores the instructions and Grok support is unverified. These three agents receive the full instructions in the first prompt and reminders in reports or follow-ups. Otrion uses the same fallback for Claude Code instructions over 3,000 characters.
+### Independent sessions and Git worktrees
 
-The conductor calls `delegate` with a worker profile and assignment. Use `dependsOn` to name earlier tasks and `files` to list workspace-relative paths or globs the worker may edit. Omitting `files` claims the whole workspace. `files: []` declares read-only work. When an agent advertises reasoning levels, the team brief lists them per worker profile and the conductor can pass `reasoning` to choose one for a task. The conductor can also `stop` and `retry` tasks. Team members use `status` and `message` to coordinate.
+**New Session** uses the current project folder by default. If another agent is working there or you start from a worktree, **Worktree with local changes** is selected automatically. You can also choose **Worktree from HEAD** for a clean checkout. Worktrees, reviews and comparisons require a trusted workspace with Git and at least one commit. Other chats and handoffs remain available without Git.
 
-Each worker’s final report must include **Summary**, **Changes** (what changed in each file), **Verification** (commands and results) and **Open issues / not verified**. If the reply has fewer than 80 non-whitespace characters, Otrion asks once for a complete report. Follow-ups retain earlier replies awaiting delivery.
+Reviews, comparisons and worktrees with local changes use the files saved on disk, including staged, unstaged and non-ignored untracked files. Save editor buffers first. The original index stays intact. Worktrees separate working files and share Git history. Agent permissions still govern access to files and commands.
 
-**Changes detected by Otrion** lists edits reported by the agent and line counts from Git when available. The conductor can call `changes` with a worker’s name to inspect the summary and a size-limited diff.
+Select the highlighted Git icon to **View Changes** or **Open Worktree** in a separate window. **Apply Changes** checks for overlapping edits and copies only changes since creation back as unstaged edits. If you started a comparison or review inside an existing worktree, its changes go back to that worktree. Chats sharing an applied checkout become read-only. Reopen worktrees from chat history until you confirm **Discard Worktree…**, which deletes the checkout and keeps the conversation.
 
-By default (`report: 'batch'`), the conductor receives successful results together once all tasks assigned in the same turn finish, including automatic reviews and fixes. With `report: 'each'`, a task reports after its own review and fixes, without waiting for other tasks. Failures, interruptions, blockers and messages bypass the batch. Stopping a task alone does not start a conductor turn. Updates accumulate while the conductor is busy. Steering can deliver messages during a turn when supported. Approval requests stay with you.
-
-**Parallel tasks** allows one to eight simultaneous assignments, with four by default and up to 24 member sessions per team. Queued work starts as slots and prerequisites become available. **Fix review findings automatically** sends findings back to the original worker and asks the reviewer to check again, up to the selected limit of one to three repairs. A failed or inconclusive review blocks dependent tasks.
-
-| Workspace | Behavior |
-| --- | --- |
-| Shared folder (default) | Overlapping declared edit scopes run in sequence. Otrion also checks edit paths reported by ACP. This cannot prevent arbitrary writes by an external tool. Shared previews can include existing edits. |
-| Automatic | Independent overlapping edits can run in separate Git worktrees. The conductor can explicitly request a shared or isolated folder. |
-| Git worktrees | Workers use detached checkouts on the workspace host. Independent tasks start at HEAD. Dependent tasks also receive the current tracked and non-ignored untracked changes, including unrelated edits. Reviewers can inspect their worker’s checkout. |
-
-Team prompts include the working folder and current Git status. If Otrion cannot verify a Git commit in that folder, it uses the shared folder and creates no worktrees. Tasks with overlapping or undeclared files run one at a time. With **Git worktrees** selected, this applies to all workers. Reports and `changes` list observed files without diffs or line counts.
-
-Use **View changes** before **Apply changes**. Applying leaves unstaged edits in the project and releases dependent tasks. Conflicting edits require manual resolution. Use **Open folder** for large patches (over 16 MB) or submodules. **Discard worktree** removes the checkout including unapplied files after confirmation. Worktrees isolate edits but share Git history and host permissions.
-
-For a sidebar smoke test after compiling the extension and bundling its webview, run `node scripts/otrion/check-team-ui.mjs` with Playwright Chromium installed. Pass a directory to save screenshots.
+After compiling the extension, run `node --test extensions/otrion-chat/test/*.test.{cjs,ts}` in Bash or Zsh to check chat behavior. To check the UI, run `node extensions/otrion-chat/test/checkChatUi.ts` with Playwright Chromium installed. Pass a directory to save screenshots of the chat interactions and layouts.
 
 ### Background sessions and notifications
 
@@ -229,7 +215,7 @@ To offer a local stdio MCP program, set `otrion.chat.stdioMcpServers` in **User 
 
 | Location | Purpose |
 | --- | --- |
-| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` is the background service, `orchestration.ts` holds the team logic, and `teamMcp.ts` is the MCP program each team agent runs. The desktop build compiles its TypeScript sources. |
+| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` runs background sessions. `chatTransfer.ts` prepares cross-agent drafts, `comparison.ts` collects first replies and `worktrees.ts` manages Git checkouts. The desktop build compiles its TypeScript sources. |
 | `extensions/otrion-*/` | Add product features as extensions. For example, a model provider can live in its own extension, and a chat interface can use the VS Code Chat API. If an extension gains package dependencies, register it in the root `pnpm-workspace.yaml` and update the lockfile. |
 | `product.json` | Configure the application name, data directories, URL scheme, and platform-specific application identifiers. |
 | `src/vs/workbench/contrib/` | Add workbench UI that requires changes to the editor shell. Keep core changes in feature-specific commits so they are easier to review during upstream merges. |
@@ -262,9 +248,9 @@ Otrion uses Open VSX for extension searches, downloads, and extension pages. Cha
 
 ## Linux Debian packages
 
-The release workflow builds `.deb` and `.tar.gz` desktop packages for x64 and ARM64 on Ubuntu 24.04. Pop!_OS and Ubuntu users can install the matching Debian package with `sudo apt install ./Otrion-0.3.10-linux-x64.deb`. Debian package versions follow `product.json`'s `otrionVersion`.
+The release workflow builds `.deb` and `.tar.gz` desktop packages for x64 and ARM64 on Ubuntu 24.04. Pop!_OS and Ubuntu users can install the matching Debian package with `sudo apt install ./Otrion-0.4.0-linux-x64.deb`. Debian package versions follow `product.json`'s `otrionVersion`.
 
-Run `bash scripts/otrion/package-release.sh` on Linux to generate both formats in `dist/v<version>/`. Install `dpkg-dev` in addition to the Linux build prerequisites. To package an existing desktop build, run `node scripts/otrion/package-deb.mts ../VSCode-linux-x64 dist/v0.3.10 x64`.
+Run `bash scripts/otrion/package-release.sh` on Linux to generate both formats in `dist/v<version>/`. Install `dpkg-dev` in addition to the Linux build prerequisites. To package an existing desktop build, run `node scripts/otrion/package-deb.mts ../VSCode-linux-x64 dist/v0.4.0 x64`.
 
 The Debian package registers the application menu entry, `otrion` command, workspace MIME type, and `otrion://` URL handler. It installs under `/usr/share/otrion` and leaves user profiles intact on removal. It does not register an APT repository. The application's update action downloads the next Debian package, which can be installed with `sudo apt install ./<package>.deb`. Archive installations retain their existing in-app update flow.
 

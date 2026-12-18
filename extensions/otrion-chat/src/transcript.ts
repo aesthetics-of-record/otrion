@@ -4,7 +4,6 @@ import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import type { SessionUpdate } from './acp';
-import { plainPrompt } from './orchestration';
 
 export interface ContentBlock {
 	type: string;
@@ -47,7 +46,36 @@ export function mentionName(file: string, lines?: [number, number]) {
 	return lines ? file + ' (' + (lines[0] === lines[1] ? lines[0] : lines[0] + '-' + lines[1]) + ')' : file;
 }
 
+export interface PromptContext {
+	type: 'context';
+	label: string;
+	text: string;
+}
+
+/** The exact text of the attached context is also available to clients outside Otrion. */
+export function contextText(context: PromptContext) {
+	return '\n\n' + context.label + '\n' + context.text;
+}
+
+/** Fold only text that matches what the user explicitly attached to this message. */
+export function restoreContexts(previous: ChatMessage[], replay: ChatMessage[]) {
+	const known = new Map<string, ChatMessage>();
+	for (const row of previous) {
+		if (row.role === 'You' && row.context) { known.set(row.text + contextText(row.context), row); }
+	}
+	if (!known.size) { return; }
+	for (const row of replay) {
+		const original = row.role === 'You' && known.get(row.text);
+		if (original) {
+			row.text = original.text;
+			row.context = original.context;
+			row.parts = original.parts;
+		}
+	}
+}
+
 export interface ChatMessage {
+	context?: PromptContext;
 	role: string;
 	text: string;
 	/** Set on user messages that mention files or folders. */
@@ -73,7 +101,7 @@ export interface ChatMessage {
 
 export function firstPrompt(messages: readonly ChatMessage[]) {
 	const prompt = messages.find(m => m.role === 'You')?.text;
-	return prompt === undefined ? undefined : plainPrompt(prompt).trim().split(/\r?\n/)[0].slice(0, 80) || undefined;
+	return prompt === undefined ? undefined : prompt.trim().split(/\r?\n/)[0].slice(0, 80) || undefined;
 }
 
 const limit = 32000;
@@ -125,32 +153,65 @@ function appendUserPart(row: ChatMessage, block: ContentBlock, text: string) {
 	}
 }
 
+/** Return the top-level row to refresh, even for a deeply nested child. */
+function findChild(rows: ChatMessage[], id: string): { index: number; child: ChatMessage } | undefined {
+	for (let index = rows.length - 1; index >= 0; index--) {
+		const row = rows[index];
+		if (row.kind !== 'subagent') { continue; }
+		if (row.childId === id) { return { index, child: row }; }
+		const nested = row.conversation && findChild(row.conversation, id);
+		if (nested) { return { index, child: nested.child }; }
+	}
+	return undefined;
+}
+
+function active(row: ChatMessage) {
+	return row.status === 'pending' || row.status === 'in_progress' || row.status === 'requires_action';
+}
+
+export function hasActiveSubagents(rows: ChatMessage[]): boolean {
+	return rows.some(row => row.kind === 'subagent' && (active(row) || !!row.conversation && hasActiveSubagents(row.conversation)));
+}
+
+/** A terminated adapter can no longer finish tools or child sessions. */
+export function endActivity(row: ChatMessage, cancelled: boolean): boolean {
+	let changed = false;
+	if ((row.kind === 'tool' || row.kind === 'subagent') && active(row)) {
+		row.status = cancelled ? 'cancelled' : 'ended';
+		changed = true;
+	}
+	for (const entry of row.conversation ?? []) {
+		if (endActivity(entry, cancelled)) { changed = true; }
+	}
+	return changed;
+}
+
 /** Apply the same ordered ACP updates to live turns and session/load replay. */
 export function applyTranscriptUpdate(rows: ChatMessage[], agent: string, update: SessionUpdate): number | undefined {
 	const type = update.sessionUpdate;
 	if (type === 'subagent_update' && update.sessionId) {
-		let index = rows.findLastIndex(row => row.childId === update.sessionId);
-		if (index < 0) {
-			index = rows.push({ role: agent, kind: 'subagent', childId: update.sessionId, parentId: update.parentId,
-				title: 'Subagent', text: '', status: 'pending', conversation: [] }) - 1;
-		}
-		const row = rows[index];
-		row.title = update.title || row.title;
-		row.text = update.description ?? row.text;
+		const existing = findChild(rows, update.sessionId);
+		const parent = update.parentId ? findChild(rows, update.parentId) : undefined;
+		if (update.parentId && !parent) { return; }
+		if (existing && existing.child.parentId !== update.parentId) { return; }
+		const row: ChatMessage = existing?.child ?? { role: agent, kind: 'subagent', childId: update.sessionId, parentId: update.parentId,
+			title: 'Subagent', text: '', status: 'pending', conversation: [] };
+		if (!existing) { (parent?.child.conversation ?? rows).push(row); }
+		if (typeof update.title === 'string' && update.title.trim()) { row.title = update.title; }
+		if (typeof update.description === 'string') { row.text = update.description; }
 		const state = update.state;
 		if (state) {
 			row.status = state.state === 'running' ? 'in_progress' : state.state === 'idle'
 				? state.stopReason === 'error' ? 'failed' : state.stopReason === 'cancelled' ? 'cancelled' : 'completed'
 				: state.state;
 		}
-		return index;
+		return existing?.index ?? parent?.index ?? rows.length - 1;
 	}
 	if (update.childId) {
-		const index = rows.findLastIndex(row => row.childId === update.childId);
-		const child = rows[index];
-		if (!child?.conversation) { return; }
-		const changed = applyTranscriptUpdate(child.conversation, child.title ?? agent, { ...update, childId: undefined });
-		return changed === undefined ? undefined : index;
+		const target = findChild(rows, update.childId);
+		if (!target?.child.conversation) { return; }
+		const changed = applyTranscriptUpdate(target.child.conversation, target.child.title ?? agent, { ...update, childId: undefined });
+		return changed === undefined ? undefined : target.index;
 	}
 	if (type === 'tool_call' || type === 'tool_call_update') {
 		if (!update.toolCallId) { return; }
