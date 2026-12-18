@@ -1,6 +1,6 @@
 /* Copyright (c) Otrion contributors. Licensed under the MIT License. */
 
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { agents, agentLocation, AgentStore, allowed, configuredPath, installIssue, isAgent, setAllowed, supportsKey, type AgentId } from './agents';
@@ -9,13 +9,11 @@ import { agentIds } from './agentCatalog';
 import { AcpClient } from './acp';
 import { homedir } from 'node:os';
 import { bundledVersion, components, parseInstalledVersion, publishedVersions, type AgentComponent } from './agentUpdates';
-import { knownAgentOptions, loadAgentOptions, type AgentOptions } from './agentOptions';
-import { maximumOrchestrators, orchestratorsKey, readOrchestrator, readOrchestrators } from './orchestration';
 
 export function registerSettings(context: vscode.ExtensionContext, store: AgentStore, onSetup: (id: AgentId) => void) {
 	const remote = !!vscode.env.remoteAuthority;
 	let panel: vscode.WebviewPanel | undefined;
-	let currentPage: 'general' | 'agents' | 'orchestrators' | 'plugins' = 'general';
+	let currentPage: 'general' | 'agents' | 'plugins' = 'general';
 	let focusPlugins: AgentId | undefined;
 	let pluginName: string | undefined;
 	let focusMcp = false;
@@ -128,65 +126,6 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		}
 	}
 
-	/** Sends the Orchestrators page its list, and which agents can play a role on this host. */
-	async function showOrchestrators(web: vscode.Webview, saved = false) {
-		const choices = await Promise.all(agentIds.map(async id => ({ id, name: agents[id].name, available: allowed(id) && !!await store.launch(id) })));
-		if (panel?.webview === web) {
-			await web.postMessage({ orchestrators: { items: readOrchestrators(context.globalState.get(orchestratorsKey)), agents: choices,
-				options: Object.fromEntries(agentIds.map(id => [id, knownAgentOptions(context, id)])), trusted: vscode.workspace.isTrusted, saved } });
-		}
-	}
-
-	const optionLoads = new Map<AgentId, Promise<AgentOptions>>();
-	/** Sends the models and permission modes an agent offers. An agent that never ran a session here is asked once. */
-	async function showRoleOptions(web: vscode.Webview, agent: AgentId, reload: boolean) {
-		let options = knownAgentOptions(context, agent);
-		let error: string | undefined;
-		if (!options || reload) {
-			try {
-				if (!allowed(agent) || !vscode.workspace.isTrusted) { throw new Error(agents[agent].name + ' is not enabled in this workspace.'); }
-				let load = optionLoads.get(agent);
-				if (!load) {
-					load = loadAgentOptions(context, store, agent).finally(() => optionLoads.delete(agent));
-					optionLoads.set(agent, load);
-				}
-				options = await load;
-			} catch (failure) {
-				error = 'Could not load the options of ' + agents[agent].name + ': ' + failure.message;
-			}
-		}
-		if (panel?.webview === web) { await web.postMessage({ roleOptions: { agent, model: options?.model ?? [], mode: options?.mode ?? [], error } }); }
-	}
-
-	async function saveOrchestrator(web: vscode.Webview, value: unknown) {
-		const draft = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
-		const orchestrator = readOrchestrator({ ...draft, id: typeof draft.id === 'string' && draft.id ? draft.id : randomUUID() });
-		const items = readOrchestrators(context.globalState.get(orchestratorsKey));
-		const index = items.findIndex(item => item.id === orchestrator?.id);
-		const problem = !orchestrator ? 'Enter a name and choose an agent for the conductor and the worker.'
-			: items.some(item => item.id !== orchestrator.id && item.name.toLowerCase() === orchestrator.name.toLowerCase()) ? 'Another orchestrator already has this name.'
-				: index < 0 && items.length >= maximumOrchestrators ? 'Delete an orchestrator before adding another one.' : undefined;
-		if (!orchestrator || problem) {
-			await web.postMessage({ orchestratorError: problem });
-			return;
-		}
-		if (index < 0) { items.push(orchestrator); } else { items[index] = orchestrator; }
-		await context.globalState.update(orchestratorsKey, items);
-		await showOrchestrators(web, true);
-	}
-
-	async function deleteOrchestrator(web: vscode.Webview, id: unknown) {
-		const items = readOrchestrators(context.globalState.get(orchestratorsKey));
-		const item = items.find(entry => entry.id === id);
-		if (!item) { return; }
-		const remove = vscode.l10n.t('Delete');
-		const choice = await vscode.window.showWarningMessage(vscode.l10n.t('Delete the orchestrator "{0}"?', item.name),
-			{ modal: true, detail: vscode.l10n.t('Sessions that were started with it keep their team.') }, remove);
-		if (choice !== remove) { return; }
-		await context.globalState.update(orchestratorsKey, readOrchestrators(context.globalState.get(orchestratorsKey)).filter(entry => entry.id !== id));
-		await showOrchestrators(web);
-	}
-
 	async function testNotification(web: vscode.Webview) {
 		const result = await vscode.commands.executeCommand<{ shown?: boolean } | undefined>('_otrion.chat.notify', {
 			session: '', notice: 'test', title: 'Otrion', agent: 'Otrion',
@@ -290,15 +229,12 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		pluginName = focusPlugins && typeof name === 'string' ? name.slice(0, 160) : undefined;
 		focusAgent = isAgent(target) || target === 'agents' ? target : undefined;
 		const marketplace = target === 'marketplace';
-		const orchestrators = target === 'orchestrators';
 		if (focusPlugins) { currentPage = 'plugins'; }
-		else if (orchestrators) { currentPage = 'orchestrators'; }
 		else if (focusAgent) { currentPage = 'agents'; }
 		else if (marketplace || !panel) { currentPage = 'general'; }
 		if (panel) {
 			panel.reveal();
 			if (focusPlugins) { void panel.webview.postMessage({ focusPlugins, pluginName, focusMcp }); }
-			else if (orchestrators) { void panel.webview.postMessage({ focusOrchestrators: true }); }
 			else if (focusAgent) { void panel.webview.postMessage({ focusAgent }); }
 			else if (marketplace) { void panel.webview.postMessage({ focusMarketplace: true }); }
 			void refresh();
@@ -313,24 +249,14 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 			if (message?.action === 'ready') {
 				void web.postMessage({ focusAgent, focusPlugins, pluginName, focusMcp, gallery: vscode.workspace.getConfiguration().get('otrion.marketplace') });
 				void showPreferences(web);
-				void showOrchestrators(web);
 				void refresh();
-			} else if (message?.action === 'orchestrators') {
-				void showOrchestrators(web);
-			} else if (message?.action === 'saveOrchestrator') {
-				void saveOrchestrator(web, message.value);
-			} else if (message?.action === 'deleteOrchestrator') {
-				void deleteOrchestrator(web, message.value);
-			} else if (message?.action === 'roleOptions' && isAgent(message.id)) {
-				void showRoleOptions(web, message.id, message.reload === true);
 			} else if (message?.action === 'plugins' && isAgent(message.id)) {
 				void plugins.handle(message.id, message);
 			} else if (message?.action === 'compareFeatures') {
 				void compareFeatures(web);
-			} else if (message?.action === 'navigate' && (message.page === 'general' || message.page === 'agents' || message.page === 'orchestrators' || message.page === 'plugins')) {
+			} else if (message?.action === 'navigate' && (message.page === 'general' || message.page === 'agents' || message.page === 'plugins')) {
 				currentPage = message.page;
 				if (currentPage === 'agents') { void refresh(); }
-				if (currentPage === 'orchestrators') { void showOrchestrators(web); }
 			} else if (message?.action === 'focusedAgent' && message.id === focusAgent) {
 				focusAgent = undefined;
 			} else if (message?.action === 'saveGallery' || message?.action === 'resetGallery') {
@@ -372,8 +298,8 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const current = panel;
 		const asset = (file: string) => readFile(context.asAbsolutePath(file), 'utf8');
 		const iconUrl = async (name: string) => 'url("data:image/svg+xml;base64,' + Buffer.from(await asset('media/' + name + '.svg')).toString('base64') + '")';
-		const [css, script, pluginScript, orchestratorScript, orbit, agentIcons] = await Promise.all([
-			asset('media/settings.css'), asset('out/webview/settings.js'), asset('out/webview/plugins.js'), asset('out/webview/orchestrators.js'), iconUrl('orbit'),
+		const [css, script, pluginScript, orbit, agentIcons] = await Promise.all([
+			asset('media/settings.css'), asset('out/webview/settings.js'), asset('out/webview/plugins.js'), iconUrl('orbit'),
 			Promise.all(agentIds.map(async id => '#' + id + ' .agent-icon, .matrix .' + id + ', .plugin-agents .' + id + ' { mask-image: ' + await iconUrl(id) + '; }')),
 		]);
 		if (panel !== current) { return; }
@@ -431,7 +357,6 @@ export function registerSettings(context: vscode.ExtensionContext, store: AgentS
 		const navigation = [
 			{ page: 'general', label: 'General', symbol: 'M2 5h7m3 0h2M2 11h2m3 0h7M9 3.5h3v3H9zM4 9.5h3v3H4z' },
 			{ page: 'agents', label: 'Agents', symbol: 'M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM4.5 6l2 2-2 2m4.5 0h2.5' },
-			{ page: 'orchestrators', label: 'Orchestrators', symbol: 'M8 5.5a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5ZM3.5 14a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5ZM12.5 14a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5ZM8 5.5V8m0 0H3.5v2.5M8 8h4.5v2.5' },
 			{ page: 'plugins', label: 'Plugins', symbol: 'M2 2h5v5H2zM9 9h5v5H9zM2 9h5v5H2zM11.5 2v5M9 4.5h5' }
 		].map(({ page, label, symbol }) =>
 			`<button type="button" aria-label="${label}" title="${label}" aria-controls="page-${page}" aria-current="${currentPage === page ? 'page' : 'false'}">${icon(symbol)}<span>${label}</span></button>`
@@ -475,61 +400,6 @@ ${agentIcons.join('\n')}</style>
 			<div class="matrix" tabindex="0" role="region" aria-label="Agent feature comparison"><table><thead><tr><th scope="col">Feature</th>${agentIds.map(id => '<th scope="col"><span class="agent-icon ' + id + '" aria-hidden="true"></span>' + agents[id].name + '</th>').join('')}</tr></thead><tbody></tbody></table></div>
 			<p>Requests and child sessions appear when the agent reports them. Local changes stay in this workspace. CLI actions depend on your installed version and session ID.</p>
 			<button type="button" class="auth-action" id="check-features">Refresh features</button><span id="feature-status" role="status"></span></details>
-			</div>
-			<div id="page-orchestrators" ${currentPage === 'orchestrators' ? '' : 'hidden'}>
-				<div id="orchestrator-overview">
-					<h1>Orchestrators</h1>
-					<p class="page-intro">Choose a team under <strong>New Session</strong> in chat. Its conductor assigns tasks to workers and brings their results back to you.</p>
-					<div id="orchestrator-list" class="catalog" hidden></div>
-					<div class="orchestrator-actions"><button class="primary" type="button" id="orchestrator-new" disabled>New Orchestrator</button><p id="orchestrator-hint" hidden></p></div>
-				</div>
-				<form id="orchestrator-editor" hidden>
-					<h1 id="orchestrator-editor-title">New Orchestrator</h1>
-					<div class="catalog orchestrator-form">
-					<label class="orchestrator-field"><span>Name</span><input id="orchestrator-name" type="text" maxlength="60" required spellcheck="false" placeholder="Feature team"></label>
-					<div class="role" data-role="conductor">
-						<div class="role-name"><strong>Conductor</strong><small>Plans the work, hands out tasks and answers you.</small></div>
-						<label><span>Agent</span><select data-field="agent" aria-label="Conductor agent"></select></label>
-						<label><span>Model</span><select data-field="model" aria-label="Conductor model"></select></label>
-						<label><span>Permission</span><select data-field="mode" aria-label="Conductor permission mode"></select></label>
-					</div>
-					<div class="profiles-header"><div class="role-name"><strong>Worker profiles</strong><small>The conductor chooses a profile for each task. Profiles can run more than once.</small></div>
-						<button type="button" class="primary" id="add-worker">Add profile</button></div>
-					<div id="worker-profiles"></div>
-					<template id="worker-template"><div class="role" data-role="worker">
-						<div class="role-name"><strong></strong><button class="auth-action" type="button">Remove</button></div>
-						<label><span>Agent</span><select data-field="agent" aria-label="Worker agent"></select></label>
-						<label><span>Model</span><select data-field="model" aria-label="Worker model"></select></label>
-						<label><span>Permission</span><select data-field="mode" aria-label="Worker permission mode"></select></label>
-						<label class="role-description"><span>When to use this profile</span><input type="text" maxlength="240" placeholder="Optional, e.g. API design and integration tests"></label>
-					</div></template>
-					<div class="role" data-role="reviewer">
-						<div class="role-name"><strong>Reviewer</strong><small>Checks completed work. Optional.</small></div>
-						<label><span>Agent</span><select data-field="agent" aria-label="Reviewer agent"></select></label>
-						<label><span>Model</span><select data-field="model" aria-label="Reviewer model"></select></label>
-						<label><span>Permission</span><select data-field="mode" aria-label="Reviewer permission mode"></select></label>
-					</div>
-					<div id="review-options" hidden>
-						<label class="preference"><span class="preference-text"><strong>Fix review findings automatically</strong><small>Ask workers to address issues and have the reviewer check again.</small></span>
-							<input role="switch" type="checkbox" id="auto-fix"></label>
-						<label class="preference" id="cycle-limit" hidden><span class="preference-text">Maximum repair attempts</span>
-							<select id="review-cycles"><option>1</option><option>2</option><option>3</option></select></label>
-					</div>
-					<p class="role-note">Default uses the agent’s usual chat settings. Permission controls which actions need your approval.</p>
-					</div>
-					<h2>Execution</h2>
-					<div class="catalog orchestrator-form">
-						<label class="preference"><span class="preference-text"><strong>Parallel tasks</strong><small>Additional tasks wait for a free slot.</small></span>
-							<select id="team-parallel"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></label>
-						<label class="preference"><span class="preference-text"><strong>Workspace</strong><small id="isolation-description"></small></span>
-							<select id="team-isolation"><option value="shared">Shared folder</option><option value="auto">Automatic</option><option value="isolated">Git worktrees</option></select></label>
-					</div>
-					<div class="orchestrator-footer">
-					<div class="gallery-actions"><button class="primary" type="submit">Save</button><button type="button" id="orchestrator-cancel">Cancel</button>
-						<button type="button" id="orchestrator-reload" class="auth-action">Reload Options</button></div>
-					</div>
-					<p id="orchestrator-status" role="status"></p>
-				</form>
 			</div>
 			<div id="page-plugins" ${currentPage === 'plugins' ? '' : 'hidden'}>
 				<div class="plugin-catalog">
@@ -581,6 +451,6 @@ ${agentIcons.join('\n')}</style>
 					</div>
 				</div>
 				<section class="plugin-detail" hidden></section>
-			</div></main><script nonce="${nonce}">${pluginScript}\n${orchestratorScript}\n${script}</script></body></html>`;
+			</div></main><script nonce="${nonce}">${pluginScript}\n${script}</script></body></html>`;
 	}), { dispose: () => { clearTimeout(loginRefresh); loginTerminals.clear(); panel?.dispose(); } });
 }

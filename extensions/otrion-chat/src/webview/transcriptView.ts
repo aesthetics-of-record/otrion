@@ -49,13 +49,11 @@ function formatted(text: string) {
 
 /** Render a message, showing mentioned files and folders as the same chips the composer uses. */
 function messageContent(row: TranscriptRow) {
-	// Team instructions that went out with a prompt stay out of sight.
-	const shown = (text: string) => row.role === 'You' ? teamPrompt(text).text : text;
 	const links = row.parts?.filter(part => part.type === 'resource_link');
-	if (!row.parts || !links?.length) { return formatted(shown(row.text)); }
+	if (!row.parts || !links?.length) { return formatted(row.text); }
 	let index = 0;
 	const source = row.parts.map(part => part.type === 'text' ? part.text : '\uE000' + index++ + '\uE001').join('');
-	const fragment = formatted(shown(source));
+	const fragment = formatted(source);
 	const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT);
 	const nodes: Text[] = [];
 	while (walker.nextNode()) { nodes.push(walker.currentNode as Text); }
@@ -413,19 +411,31 @@ function executionPanel(command: string, row: TranscriptRow) {
 	return panel;
 }
 
-function activityBody(body: HTMLElement, row: TranscriptRow) {
-	if (row.text) { body.append(formatted(row.text)); }
-	if (row.conversation) {
-		for (const entry of row.conversation) {
-			const line = document.createElement('section');
-			const label = document.createElement('strong');
-			label.textContent = entry.kind ? [activityTitle(entry), entry.status?.replaceAll('_', ' ')].filter(Boolean).join(' · ')
-				: entry.role === 'You' ? 'Task' : 'Reply';
-			line.append(label);
-			activityBody(line, entry);
-			body.append(line);
-		}
+/** Keep expanded nested tools and keyboard focus intact as the child streams. */
+function renderSubagent(body: HTMLElement, row: TranscriptRow, previous?: TranscriptRow) {
+	let description = body.firstElementChild;
+	if (!description) {
+		description = document.createElement('div');
+		body.append(description);
 	}
+	if (previous?.text !== row.text) {
+		description.replaceChildren(formatted(row.text));
+	}
+	const entries = row.conversation ?? [];
+	while (body.children.length > entries.length + 1) { body.lastElementChild!.remove(); }
+	for (const [index, entry] of entries.entries()) {
+		let child = body.children[index + 1] as HTMLElement | undefined;
+		if (!child) {
+			child = document.createElement('article');
+			body.append(child);
+		}
+		renderMessage(child, entry);
+	}
+}
+
+function activityBody(body: HTMLElement, row: TranscriptRow) {
+	if (row.kind === 'subagent') { renderSubagent(body, row); return; }
+	if (row.text) { body.append(formatted(row.text)); }
 	const command = commandText(row);
 	if (command) { body.append(executionPanel(command, row)); }
 	else if (row.input) { outputBlock(body, 'Input', row.input); }
@@ -467,7 +477,17 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		transcriptRows.push(row);
 		messages.append(row);
 	}
+	renderMessage(row, message);
+}
+
+function renderMessage(row: HTMLElement, message: TranscriptRow) {
 	const previous = rowModels.get(row);
+	if (previous?.kind !== message.kind || previous?.childId !== message.childId) {
+		row.replaceChildren();
+		delete row.dataset.view;
+		delete row.dataset.status;
+		row.removeAttribute('data-failed');
+	}
 	rowModels.set(row, message);
 	if (message.kind === 'decision') {
 		row.className = 'decision-receipt';
@@ -481,19 +501,13 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		renderEditRow(row, message, edits);
 		return;
 	}
-	const team = message.role === 'You' && !message.kind ? teamPrompt(message.text) : undefined;
-	if (team?.report !== undefined) {
-		renderTeamReport(row, team.report);
-		return;
-	}
 	if (row.dataset.view) {
 		delete row.dataset.view;
-		delete row.dataset.report;
 		row.replaceChildren();
 	}
 	if (message.kind) {
 		row.className = 'activity ' + message.kind;
-		let details = row.querySelector('details');
+		let details = row.querySelector<HTMLDetailsElement>(':scope > details');
 		if (!details) {
 			details = document.createElement('details');
 			const summary = document.createElement('summary');
@@ -515,6 +529,13 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		heading.querySelector('path')!.setAttribute('d', activityPaths[icon] ?? activityPaths[message.kind === 'tool' ? 'tool' : 'chevron']);
 		const label = heading.querySelector('span')!;
 		label.textContent = activityTitle(message, command);
+		if (message.kind === 'subagent') {
+			const calls = message.conversation?.filter(entry => entry.kind === 'tool') ?? [];
+			const live = calls.findLast(entry => entry.status === 'in_progress' || entry.status === 'pending');
+			const progress = live ? activityTitle(live, commandText(live)) : calls.length ? calls.length + (calls.length === 1 ? ' tool' : ' tools') : '';
+			if (progress) { label.textContent += ' · ' + progress; }
+			label.title = label.textContent;
+		}
 		const labels: Record<string, string> = { in_progress: 'Running', pending: 'Queued', requires_action: 'Waiting for input', completed: message.kind === 'subagent' ? 'Done' : '', failed: 'Failed', cancelled: 'Stopped', ended: 'Turn ended' };
 		const entries = message.entries;
 		const state = message.status ?? '';
@@ -524,6 +545,7 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 		row.toggleAttribute('data-failed', state === 'failed' || !!message.exit && message.exit !== 'Exit code 0');
 		if (details.open) {
 			const body = details.lastElementChild as HTMLElement;
+			if (message.kind === 'subagent') { renderSubagent(body, message, previous); return; }
 			const expanded = new Map(Array.from(body.querySelectorAll<HTMLDetailsElement>('details[data-section][open]'), section => {
 				const pre = section.querySelector('pre')!;
 				return [section.dataset.section, [pre.scrollTop, pre.scrollLeft]] as const;
@@ -544,10 +566,8 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 			}
 		}
 	} else {
-		if (previous && !previous.kind && previous.text === message.text && previous.role === message.role && !message.artifacts?.length && !previous.artifacts?.length) { return; }
+		if (previous && !previous.kind && previous.text === message.text && previous.role === message.role && !message.context && !previous.context && !message.artifacts?.length && !previous.artifacts?.length) { return; }
 		row.className = message.role === 'You' ? 'user' : message.role === 'Connection' ? 'error' : 'assistant';
-		// A team member reads its conductor's messages where a chat has the user's.
-		row.classList.toggle('from-conductor', !!team?.fromConductor);
 		const body = document.createElement('div');
 		body.className = 'message-body markdown-body';
 		if (row.className === 'error') {
@@ -558,6 +578,12 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 			row.replaceChildren(label, body);
 		} else {
 			body.append(messageContent(message));
+			if (message.context) {
+				const context = document.createElement('details');
+				context.className = 'sent-context';
+				context.append(chatLabel('summary', message.context.label), chatLabel('pre', message.context.text));
+				body.append(context);
+			}
 			// Keep the copy button focused while the response streams.
 			const copy = row.querySelector(':scope > .transcript-action');
 			if (copy && message.text) {
@@ -565,10 +591,7 @@ function renderTranscriptRow(index: number, message: TranscriptRow) {
 			} else {
 				row.replaceChildren(body);
 				if (message.text) {
-					row.append(copyButton('Copy as Markdown', () => {
-						const model = rowModels.get(row)!;
-						return model.role === 'You' ? teamPrompt(model.text).text : model.text;
-					}));
+					row.append(copyButton('Copy as Markdown', () => rowModels.get(row)!.text));
 				}
 			}
 		}
