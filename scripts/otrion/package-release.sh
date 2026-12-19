@@ -44,6 +44,7 @@ for (const directory of otrionExtensionDirectories) {
 }
 NODE
 test -s "$resources/extensions/otrion-chat/media/markdown.js"
+test -s "$resources/extensions/otrion-chat/media/mermaid.js"
 test -f "$resources/extensions/otrion-dev-containers/resources/start-server.sh"
 node "$resources/node_modules.asar.unpacked/@devcontainers/cli/devcontainer.js" --version
 case "$platform" in

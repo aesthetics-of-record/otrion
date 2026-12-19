@@ -17,6 +17,7 @@ interface WebviewMessage {
 	target?: string;
 	open?: boolean;
 	request?: string;
+	text?: string;
 	parts: { text?: string }[];
 }
 
@@ -35,13 +36,14 @@ if (screenshots) { await mkdir(screenshots, { recursive: true }); }
 const hooks = registerHooks({
 	resolve: (name, context, next) => name === 'vscode' ? { url: 'test:vscode', shortCircuit: true } : next(name, context),
 	load: (url, context, next) => url === 'test:vscode'
-		? { format: 'module', source: 'export const Uri = { joinPath: (folder, name) => folder + "/" + name };', shortCircuit: true }
+		? { format: 'module', source: 'export const Uri = { joinPath: (folder, name) => folder + "/" + name }; export const l10n = { t: message => message };', shortCircuit: true }
 		: next(url, context),
 });
 const { chatHtml } = createRequire(extension)('./out/chatHtml.js');
 hooks.deregister();
 const origin = 'https://otrion.invalid';
-const chat = chatHtml({ cspSource: origin, asWebviewUri: (file: string) => origin + '/' + file }, 'media', 'out/webview');
+const resourceOrigin = 'https://file+.vscode-resource.vscode-cdn.net';
+const chat = chatHtml({ cspSource: 'https://*.vscode-cdn.net', asWebviewUri: (file: string) => resourceOrigin + '/' + file }, 'media', 'out/webview');
 const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
 try {
 	const page = await browser.newPage({ viewport: { width: 340, height: 780 } });
@@ -50,13 +52,13 @@ try {
 	page.on('pageerror', error => errors.push(error.message));
 	await page.route('**/*', async route => {
 		const url = new URL(route.request().url());
-		if (url.origin !== origin) { return route.abort(); }
+		if (url.origin !== origin && url.origin !== resourceOrigin) { errors.push(url.origin); return route.abort(); }
 		const path = url.pathname.slice(1);
 		if (path === 'chat') {
 			return route.fulfill({ contentType: 'text/html', body: chat });
 		}
 		if (!/^(media|out\/webview)\/[\w.-]+\.(js|css|svg)$/.test(path)) { return route.abort(); }
-		return route.fulfill({ contentType: path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml', body: await asset(path) });
+		return route.fulfill({ headers: { 'Access-Control-Allow-Origin': '*' }, contentType: path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml', body: await asset(path) });
 	});
 	await page.addInitScript(() => {
 		window.calls = [];
@@ -89,7 +91,7 @@ try {
 	}
 	await page.goto(origin + '/chat');
 	await theme('dark');
-	const deliver = async (data: object) => page.evaluate(message => window.dispatchEvent(new MessageEvent('message', { data: message })), data);
+	const deliver = async (data: object) => page.evaluate(message => window.dispatchEvent(new MessageEvent('message', { data: message, origin: window.origin })), data);
 	const call = (type: string) => page.evaluate(value => window.calls.findLast(entry => entry.type === value)!, type);
 	const items = [{ id: 'claude', label: 'Claude Code' }, { id: 'codex', label: 'Codex' }, { id: 'grok', label: 'Grok Build' }];
 	const cwd = '/workspace/feature';
@@ -114,6 +116,39 @@ try {
 	];
 	await state('a', rows);
 	await page.locator('#input').waitFor();
+	const flow = 'flowchart LR\n  A[시작] --> B{승인?}\n  B -->|예| C[완료]\n';
+	const mermaid = (text: string) => ({ role: 'Codex', text: '```mermaid\n' + text });
+	await state('diagrams', [mermaid(flow)]);
+	assert.equal(await page.locator('pre code.language-mermaid').textContent(), flow);
+	assert.equal(await page.locator('.mermaid-renderer').count(), 0);
+	const diagramRows = [
+		mermaid(flow + '```'),
+		{ role: 'You', text: '~~~Mermaid\nsequenceDiagram\n  Alice->>Bob: Hello!\n~~~' },
+		mermaid('not a diagram\n```'),
+		{ role: 'Codex', text: '```js\nconst a = 1;\n```' },
+	];
+	await state('diagrams', diagramRows);
+	const diagrams = page.locator('.mermaid-preview');
+	await diagrams.nth(1).waitFor();
+	assert.equal(await diagrams.count(), 2);
+	assert.deepEqual(await page.locator('pre:visible code').allTextContents(), ['not a diagram\n', 'const a = 1;\n']);
+	assert.equal(await page.locator('.mermaid-renderer').getAttribute('sandbox'), 'allow-scripts');
+	await check('mermaid-dark', '#messages');
+	const darkImage = await diagrams.first().locator('img').getAttribute('src');
+	await theme('light');
+	await page.waitForFunction(dark => document.querySelector<HTMLImageElement>('.mermaid-preview img')!.src !== dark, darkImage);
+	await check('mermaid-light', '#messages');
+	await diagrams.first().click();
+	assert.equal(await diagrams.first().getAttribute('aria-pressed'), 'true');
+	await check('mermaid-zoom', '#messages');
+	await page.locator('.mermaid-source').first().click();
+	assert.equal(await page.locator('pre:visible').first().innerText(), flow);
+	await page.locator('.code-bar .transcript-action').first().click();
+	assert.equal((await call('copyCode')).text, flow);
+	await page.locator('.mermaid-source').first().click();
+	await diagrams.first().waitFor();
+	await theme('dark');
+	await state('a', rows);
 	const git = page.locator('#git');
 	const tooltip = page.locator('#git-panel');
 	const repo: GitState = { kind: 'repo', root: cwd, branch: 'main' };

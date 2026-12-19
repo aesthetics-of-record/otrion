@@ -3,6 +3,7 @@
 import MarkdownIt from 'markdown-it';
 import hljs from 'highlight.js/lib/common';
 import { structuredPatch } from 'diff';
+import { showDiagram } from './diagram';
 
 const md = new MarkdownIt({
 	html: false,
@@ -14,6 +15,17 @@ const md = new MarkdownIt({
 		return '';
 	},
 });
+
+// markdown-it also emits a fence while its closing line is still being streamed.
+const fence = md.renderer.rules.fence!;
+md.renderer.rules.fence = (tokens, index, options, env, renderer) => {
+	const token = tokens[index];
+	if (/^mermaid(?:\s|$)/i.test(token.info.trim()) && token.map && token.content.length <= 50000 && token.content.trim()
+		&& token.map[1] - token.map[0] === token.content.split('\n').length + 1) {
+		token.attrSet('data-mermaid', '');
+	}
+	return fence(tokens, index, options, env, renderer);
+};
 
 // File names such as `DESIGN.md` or `main.rs` end in country code domains, so linkify-it's fuzzy
 // matching turned them into web links. Like GitHub, autolink only URLs with a scheme or `www.`.
@@ -100,6 +112,7 @@ export function render(source: string, copyButton: (text: string) => HTMLButtonE
 		bar.append(copyButton(code.textContent));
 		pre.replaceWith(box);
 		box.append(bar, pre);
+		if (code.hasAttribute('data-mermaid')) { void showDiagram(pre, bar); }
 	}
 	for (const table of fragment.querySelectorAll('table')) {
 		const wrap = document.createElement('div');

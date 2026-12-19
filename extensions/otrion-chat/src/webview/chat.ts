@@ -905,7 +905,9 @@ function applyTranscript(tab: string, update: TranscriptUpdate | undefined) {
 	}
 	transcriptVersion = update.version;
 }
-window.addEventListener('message', ({ data }) => {
+window.addEventListener('message', ({ data, origin }) => {
+	// Only the webview host can update chat state. Sandboxed frames have an opaque origin.
+	if (origin !== window.origin) { return; }
 	if (data.type === 'empty' || data.type === 'state') {
 		element('chat-loading').hidden = true;
 		thread.hidden = false;

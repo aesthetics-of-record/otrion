@@ -42,6 +42,14 @@ article { margin: 18px 0 22px; min-width: 0; line-height: 1.55; }
 .error .message-body { white-space: pre-wrap; }
 .code-block { border: 1px solid var(--line); border-radius: 7px; background: var(--surface); overflow: hidden; margin: 9px 0; }
 .code-bar { display: flex; justify-content: space-between; align-items: center; padding: 2px 5px 2px 9px; border-bottom: 1px solid var(--line); font: 11px var(--mono); color: var(--muted); }
+.mermaid-renderer { position: fixed; visibility: hidden; pointer-events: none; width: 960px; height: 720px; border: 0; }
+.mermaid-source { margin-inline: auto 4px; border-radius: 3px; padding: 3px 6px; }
+.mermaid-preview:not([hidden]) { display: block; width: 100%; padding: 8px; overflow: auto; cursor: zoom-in; scrollbar-width: thin; }
+.mermaid-preview:hover { background: var(--surface); }
+.mermaid-preview:focus-visible { outline-offset: -2px; }
+.markdown-body .mermaid-preview img { display: block; margin: auto; max-height: none; }
+.mermaid-preview[aria-pressed=true] { cursor: zoom-out; }
+.markdown-body .mermaid-preview[aria-pressed=true] img { max-width: none; zoom: 1.5; }
 pre { overflow-x: auto; padding: 10px; margin: 0; font: 12px/1.55 var(--mono); }
 pre code { font: inherit; }
 footer { position: relative; flex: none; padding: 0 10px 9px; }

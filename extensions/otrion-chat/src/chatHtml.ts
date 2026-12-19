@@ -7,6 +7,7 @@ import { agentIds } from './agentCatalog';
 export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode.Uri) {
 	const nonce = randomBytes(16).toString('base64');
 	const resource = (dir: vscode.Uri, file: string) => web.asWebviewUri(vscode.Uri.joinPath(dir, file));
+	const mermaid = resource(media, 'mermaid.js');
 	const icon = (path: string) => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
 	const placeholder = 'Ask about your code, @ for context, / for commands…';
 	const arrow = icon('M12 19V5m-6 6 6-6 6 6');
@@ -17,8 +18,8 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		`<button type="button" data-agent-action="${id}" aria-haspopup="dialog" aria-controls="session-actions" aria-expanded="false">${glyph}<span>${label}</span>${icon('m9 6 6 6-6 6')}</button>`;
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${web.cspSource} https: data:; style-src ${web.cspSource} 'nonce-${nonce}'; script-src ${web.cspSource};">
-<style nonce="${nonce}">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${web.cspSource} https: data:; style-src ${web.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${web.cspSource};">
+<style>
 	${agentIds.map(id => '[data-agent="' + id + '"] .agent-icon { mask-image: url("' + resource(media, id + '.svg') + '"); }').join('\n')}
 	body { margin: 0; background: var(--vscode-sideBar-background); }
 	#chat-loading:not([hidden]) { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; color: var(--vscode-descriptionForeground); font: 12px var(--vscode-font-family, system-ui); opacity: 0; animation: chat-loading-in 160ms ease-out 180ms forwards; }
@@ -27,6 +28,10 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 </style>
 <link rel="stylesheet" href="${resource(media, 'chat.css')}">
 </head><body>
+	<template id="mermaid-controls">
+		<button type="button" class="mermaid-source" data-diagram="${vscode.l10n.t('Diagram')}">${vscode.l10n.t('Code')}</button>
+		<button type="button" class="mermaid-preview" aria-pressed="false" aria-label="${vscode.l10n.t('Zoom Diagram')}"><img alt="${vscode.l10n.t('Mermaid diagram')}"></button>
+	</template>
 	<template id="copy-action"><button type="button" class="transcript-action">${icon('M10.5 3.5h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z M4.5 7.5v11a2 2 0 0 0 2 2h9')}${icon('m4.5 12 4.3 4.3q.7.7 1.4 0l9.3-9.3')}</button></template>
 	<div id="chat-loading" role="status"><img src="${resource(media, 'orbit.svg')}" width="32" height="32" alt=""><span>Loading chat…</span></div>
 	<div id="chat-column">
@@ -180,12 +185,12 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		<p id="sidebar-status" role="status"></p>
 		<button id="sidebar-settings" class="agent-settings-link" type="button" hidden>Open agent settings</button>
 	</aside>
-	<script src="${resource(media, 'markdown.js')}"></script>
-	<script src="${resource(scripts, 'composer.js')}"></script>
-	<script src="${resource(scripts, 'transcriptView.js')}"></script>
-	<script src="${resource(scripts, 'sessionMenu.js')}"></script>
-	<script src="${resource(scripts, 'agents.js')}"></script>
-	<script src="${resource(scripts, 'decisions.js')}"></script>
-	<script src="${resource(scripts, 'chat.js')}"></script>
+	<script nonce="${nonce}" src="${resource(media, 'markdown.js')}" data-mermaid="${mermaid}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'composer.js')}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'transcriptView.js')}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'sessionMenu.js')}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'agents.js')}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'decisions.js')}"></script>
+	<script nonce="${nonce}" src="${resource(scripts, 'chat.js')}"></script>
 </body></html>`;
 }

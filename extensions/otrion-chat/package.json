@@ -24,7 +24,8 @@
 		"@types/markdown-it": "^14.1.2",
 		"diff": "8.0.3",
 		"highlight.js": "^11.8.0",
-		"markdown-it": "^14.2.0"
+		"markdown-it": "^14.2.0",
+		"mermaid": "^12.2.0"
 	},
 	"contributes": {
 		"customEditors": [
