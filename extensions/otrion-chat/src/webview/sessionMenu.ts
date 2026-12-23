@@ -369,12 +369,11 @@ function createSessionTools() {
 		update(agent?: string) {
 			for (const entry of [trigger, plugins, ...agentActions]) {
 				const action = entry.dataset.agentAction;
-				const reason = metadata.worktree || action === 'review' || action === 'compare' ? worktreeBlock : '';
-				entry.disabled = !!reason || !trusted || !allowed || busy || !!metadata.activeChildren || metadata.configuring || !request.hidden || !!metadata.locked;
+				entry.disabled = !trusted || !allowed || busy || !!metadata.activeChildren || metadata.configuring || !request.hidden;
 				entry.hidden = (action === 'continue' || action === 'review') && !transcriptRows.length;
-				entry.title = reason || (busy || metadata.activeChildren ? 'Available after the reply finishes' : '');
+				entry.title = busy || metadata.activeChildren ? 'Available after the reply finishes' : '';
 			}
-			if (busy || !agent || !allowed || !trusted || metadata.locked || !request.hidden || active.disabled) { close(); }
+			if (busy || !agent || !allowed || !trusted || !request.hidden || active.disabled) { close(); }
 			review.hidden = request.hidden || visible;
 		},
 		result(data: { request: string; model?: MenuData; key: string; error?: string }) {
@@ -421,10 +420,10 @@ function createWorkspaceControls() {
 	}
 	return {
 		render(data: SessionMetadata) {
-			const workspace = data.worktree ? [] : data.folders ?? [];
+			const workspace = data.folders ?? [];
 			// A session resumed from history may work outside the workspace.
 			const folders = !data.cwd || workspace.some(folder => folder.path === data.cwd) ? workspace
-				: [{ path: data.cwd, name: data.worktree ? 'Worktree · ' + data.workspace : data.workspace ?? data.cwd }, ...workspace];
+				: [{ path: data.cwd, name: data.workspace ?? data.cwd }, ...workspace];
 			const signature = JSON.stringify([data.cwd, folders]);
 			if (rendered !== signature) {
 				rendered = signature;

@@ -37,6 +37,7 @@ test('Session history follows workspace folders across pages, adapter errors and
 		{ sessions: [{ sessionId: 'root', cwd: project }, { sessionId: 'sibling', cwd: project + '-copy' },
 			{ sessionId: 'parent', cwd: root }, { sessionId: 'empty', cwd: empty }], nextCursor: '1' },
 		{ sessions: [{ sessionId: 'nested', cwd: path.join(project, 'src') }, { sessionId: 'other', cwd: other },
+			{ sessionId: 'worktree', cwd: path.join(project, '.git', 'otrion-worktrees', 'one') },
 			{ sessionId: 'escaped', cwd: project + path.sep + '..' + path.sep + 'outside' }] },
 	];
 	const adapter = `

@@ -5,7 +5,6 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { SessionRecord } from './chatSession';
 import type { ChatMessage } from './transcript';
-import type { Worktree } from './worktrees';
 
 /** A session as kept in workspace state. Its transcript lives in the transcript store. */
 export interface StoredRecord extends Omit<SessionRecord, 'messages'> {
@@ -17,9 +16,10 @@ export interface StoredRecord extends Omit<SessionRecord, 'messages'> {
 	preview?: string;
 }
 
-// Read old metadata only to preserve access to existing detached checkouts and conversations.
+// Metadata of versions that ran chats in Git worktrees or teams. It is only read to keep their conversations.
 interface PreviousRecord extends StoredRecord {
-	member?: { parent: string; worktree?: Worktree; applied?: boolean };
+	worktree?: { project: string };
+	member?: { parent: string; worktree?: { cwd: string } };
 	team?: { name?: string };
 	teamClock?: object;
 	setup?: object;
@@ -27,18 +27,23 @@ interface PreviousRecord extends StoredRecord {
 	tokens?: number;
 }
 
+/**
+ * Moves chats out of Git worktrees and into their project. Agents tie a session to its folder, so the
+ * next message starts a new one below the saved conversation. Checkouts on disk are left alone.
+ */
 export function restoreRecords(saved: readonly PreviousRecord[]): StoredRecord[] {
-	const projects = new Map(saved.map(record => [record.id, record.cwd]));
-	const checkouts = new Map<string, SessionRecord['worktree']>();
+	const folders = new Map(saved.map(record => [record.id, record.cwd]));
+	const projects = new Map<string, string | undefined>();
 	for (const { member } of saved) {
-		if (!member?.worktree) { continue; }
-		const project = projects.get(member.parent);
-		if (project) {
-			checkouts.set(member.worktree.cwd, { project, tree: member.worktree, state: member.applied ? 'applied' : undefined });
-		}
+		if (member?.worktree) { projects.set(member.worktree.cwd, folders.get(member.parent)); }
 	}
-	return saved.map(({ member, team, teamClock, setup, tokens, contextTokens, ...record }) => {
-		if (member && record.cwd) { record.worktree ??= checkouts.get(record.cwd); }
+	return saved.map(({ worktree, member, team, teamClock, setup, tokens, contextTokens, ...record }) => {
+		const project = worktree?.project ?? (member && record.cwd ? projects.get(record.cwd) : undefined);
+		if (project) {
+			record.cwd = project;
+			record.earlierRows = record.messages?.length || record.rows;
+			delete record.remoteId;
+		}
 		if (team && !record.title && !record.localTitle) { record.localTitle = team.name; }
 		return record;
 	});

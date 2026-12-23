@@ -2,7 +2,7 @@
 
 import { agents, isAgent, type AgentId } from './agentCatalog';
 import type { createSession, SessionRecord } from './chatSession';
-import { worktreeSummary, type ChangeSummary } from './worktrees';
+import type { PromptContext } from './transcript';
 
 /** Validate the complete selection before starting any of the chats. */
 export function comparisonTargets(ids: unknown, enabled: AgentId[]): AgentId[] {
@@ -11,34 +11,17 @@ export function comparisonTargets(ids: unknown, enabled: AgentId[]): AgentId[] {
 	return ids;
 }
 
-/** A comparison can stream many replies per second. Inspect files only once an agent is idle. */
-export class ComparisonChanges {
-	private readonly entries = new WeakMap<SessionRecord, { summary?: ChangeSummary; unavailable?: boolean }>();
-
-	invalidate(record: SessionRecord) {
-		this.entries.delete(record);
-	}
-
-	read(record: SessionRecord, busy: boolean, refresh: () => void) {
-		const checkout = record.worktree;
-		if (!checkout || checkout.state === 'discarded' || busy) {
-			this.invalidate(record);
-			return undefined;
-		}
-		const cached = this.entries.get(record);
-		if (cached) { return cached; }
-		const entry: { summary?: ChangeSummary; unavailable?: boolean } = {};
-		this.entries.set(record, entry);
-		void worktreeSummary(checkout.tree).then(summary => { entry.summary = summary; }, () => { entry.unavailable = true; }).then(() => {
-			if (this.entries.get(record) === entry) { refresh(); }
-		});
-		return entry;
-	}
+/** The agents share one folder, so ask for answers instead of simultaneous edits. The chat shows this with the question. */
+export function comparisonPrompt(input: readonly unknown[]): unknown[] {
+	const isContext = (part: unknown): part is PromptContext => (part as Partial<PromptContext> | undefined)?.type === 'context';
+	const attached = input.find(isContext);
+	const note = 'Other agents are answering the same question in this folder. Answer without creating, editing or deleting files.';
+	const context: PromptContext = { type: 'context', label: attached?.label ?? 'Answer only', text: attached ? note + '\n\n' + attached.text : note };
+	return [context, ...input.filter(part => !isContext(part))];
 }
 
 /** Follow-ups belong to their individual conversations, outside the original comparison. */
-export function comparisonAnswer(record: SessionRecord, session?: Pick<ReturnType<typeof createSession>, 'busy' | 'activeChildren' | 'awaitingInput' | 'status'>,
-	changes?: ReturnType<ComparisonChanges['read']>) {
+export function comparisonAnswer(record: SessionRecord, session?: Pick<ReturnType<typeof createSession>, 'busy' | 'activeChildren' | 'awaitingInput' | 'status'>) {
 	let question: string | undefined;
 	const replies: string[] = [];
 	let error: string | undefined;
@@ -51,6 +34,6 @@ export function comparisonAnswer(record: SessionRecord, session?: Pick<ReturnTyp
 		} else if (row.role === 'Connection') { error = row.text; }
 		else if (question !== undefined) { replies.push(row.text); }
 	}
-	return { id: record.id, worktree: record.worktree && (record.worktree.state ?? 'active'), changes, agent: record.agent, label: agents[record.agent].name, question, text: replies.join('\n\n'),
+	return { id: record.id, agent: record.agent, label: agents[record.agent].name, question, text: replies.join('\n\n'),
 		busy: !followUp && !!(session?.busy || session?.activeChildren), waiting: !followUp && session?.awaitingInput, status: error || (!followUp && session?.status) || '' };
 }

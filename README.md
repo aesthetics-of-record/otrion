@@ -10,7 +10,7 @@ Otrion is an open-source IDE built on Code - OSS, the open-source project behind
 2. Open a project and go to **Otrion Settings → Agents** to install and enable your preferred agent.
 3. Open the chat sidebar and select **+** to start a session.
 
-Use **+** in the composer to [request a review, hand off a task, or compare answers](docs/otrion/development.md#working-with-more-than-one-agent). Reviews and comparisons use separate Git worktrees automatically. **Continue with** keeps the current files. Expand a **Subagent** row to follow native agent activity.
+Use **+** in the composer to [request a review, hand off a task, or compare answers](docs/otrion/development.md#working-with-more-than-one-agent). Every chat works directly in your project folder. Expand a **Subagent** row to follow native agent activity.
 
 To build Otrion from source or work on its built-in extensions, see the [development guide](docs/otrion/development.md). For bug reports and pull requests, see [Contributing](CONTRIBUTING.md).
 

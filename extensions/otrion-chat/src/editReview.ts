@@ -27,13 +27,6 @@ function snapshot(file: vscode.Uri, text: string) {
 	return file.with({ scheme, query: id });
 }
 
-/** Show a read-only patch from an isolated session. */
-export async function reviewPatch(agent: string, content: string) {
-	const label = agent + '.diff';
-	const uri = snapshot(vscode.Uri.from({ scheme, path: '/' + label }), content);
-	await vscode.window.showTextDocument(uri, { preview: true, preserveFocus: true });
-}
-
 async function currentText(file: vscode.Uri) {
 	try {
 		return (await vscode.workspace.openTextDocument(file)).getText();

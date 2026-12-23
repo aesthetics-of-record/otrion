@@ -101,7 +101,7 @@ try {
 		rowCount: messages.length, transcript: { full: true, version: 1, messages }, ...fields,
 	});
 	const updateGit = (git: GitState, canInit = false, tabId = 'a') => deliver({
-		type: 'gitState', tabId, cwd, git, canInit, canIsolate: git.kind === 'repo',
+		type: 'gitState', tabId, cwd, git, canInit,
 	});
 	const rows = [
 		{ role: 'You', text: 'Keep my filters when I go back to the list.' },
@@ -156,15 +156,12 @@ try {
 	const review = page.locator('[data-agent-action=review]');
 	const compare = page.locator('[data-agent-action=compare]');
 	const handoff = page.locator('[data-agent-action=continue]');
-	assert.ok(await review.isDisabled() && await compare.isDisabled());
 	const states: GitState[] = [repo, { kind: 'no-commit' }, { kind: 'unavailable', reason: 'Git timed out.' }, { kind: 'none' }];
 	for (const mode of ['dark', 'light']) {
 		await theme(mode);
 		for (const info of states) {
 			await updateGit(info, true);
-			assert.equal(await compare.isDisabled(), info.kind !== 'repo');
-			assert.equal(await review.isDisabled(), info.kind !== 'repo');
-			assert.ok(await handoff.isEnabled());
+			for (const action of [review, compare, handoff]) { assert.ok(await action.isEnabled()); }
 			assert.deepEqual(await page.locator('#send').boundingBox(), sendBox);
 			await git.hover();
 			await page.locator('#git-panel[role=tooltip]').waitFor();
@@ -176,48 +173,19 @@ try {
 	await git.click();
 	await page.locator('#git-init').click();
 	assert.equal((await call('initGit')).tabId, 'a');
-	await deliver({ type: 'sessionMenu', menu: 'new', items, gitKind: 'none' });
-	assert.ok(await page.locator('#isolation').isDisabled());
-	await deliver({ type: 'sessionLocation', gitKind: 'repo', project: cwd });
-	assert.ok(await page.locator('#isolation').isEnabled());
-	await deliver({ type: 'sessionLocation', gitKind: 'no-commit' });
-	assert.ok(await page.locator('#isolation').isDisabled());
+	await deliver({ type: 'sessionMenu', menu: 'new', items });
+	await check('new-session', '#session-menu');
 	await page.click('[data-choice=codex]');
-	assert.deepEqual(await call('newSession'), { type: 'newSession', tabId: 'a', id: 'codex', isolation: 'shared' });
+	assert.deepEqual(await call('newSession'), { type: 'newSession', tabId: 'a', id: 'codex' });
 	await page.click('#context');
 	await check('without-git', '#context-panel');
 	await page.keyboard.press('Escape');
 	await updateGit(repo);
-	await deliver({ type: 'sessionMenu', menu: 'new', items, project: cwd, parallel: true });
-	assert.equal(await page.locator('#isolation').inputValue(), 'changes');
-	await deliver({ type: 'sessionLocation', gitKind: 'none' });
-	assert.ok(await page.locator('#session-menu').isHidden());
-	await deliver({ type: 'sessionMenu', menu: 'new', items, project: cwd });
-	assert.equal(await page.locator('#isolation').inputValue(), 'shared');
-	await page.selectOption('#isolation', 'changes');
-	await check('new-session', '#session-menu');
-	await page.click('[data-choice="claude"]');
-	assert.deepEqual(await call('newSession'), { type: 'newSession', tabId: 'a', id: 'claude', isolation: 'changes' });
-	const checkout = { worktree: 'active', workspace: 'example', folders: [{ name: 'example', path: '/workspace' }] };
-	await state('a', rows, checkout);
-	await updateGit({ kind: 'unavailable' });
-	await page.fill('#input', 'Keep this draft');
-	assert.ok(await page.locator('#send').isDisabled());
-	assert.ok(await handoff.isDisabled());
-	assert.ok(await page.locator('[data-tree=apply]').isDisabled());
-	await page.fill('#input', '');
-	await updateGit({ ...repo, branch: 'cd12ab34', detached: true });
-	await state('a', rows, { ...checkout, activeChildren: true });
+	await state('a', rows, { activeChildren: true });
 	assert.ok(await compare.isDisabled());
-	assert.ok(await page.locator('[data-tree=discard]').isDisabled());
-	await state('a', rows, checkout);
+	await state('a', rows);
 	assert.ok(await compare.isEnabled());
-	assert.equal(await page.locator('#folder').isVisible(), false);
-	assert.equal(await page.locator('#git-title').innerText(), 'Worktree · example · cd12ab34');
-	await git.click();
-	await check('worktree', '#git-panel');
-	await page.click('[data-tree=diff]');
-	assert.equal((await call('worktree')).action, 'diff');
+	assert.equal(await page.locator('#git-title').innerText(), 'Git: main · ' + cwd);
 	await theme('dark');
 	await page.click('.subagent summary');
 	await page.click('.subagent .subagent summary');
@@ -268,18 +236,12 @@ try {
 	await page.click('.session-submit .affirm');
 	assert.equal(await page.locator('#model').isVisible(), false);
 	await check('compare-draft', 'footer');
-	await updateGit({ kind: 'none' });
-	assert.ok(await page.locator('#send').isDisabled());
-	assert.ok(await page.locator('#recipients').isDisabled());
-	await page.keyboard.press('Enter');
-	assert.equal((await call('startChats')).action, 'review');
-	await updateGit(repo);
 	await page.keyboard.press('Enter');
 	assert.deepEqual(await call('startChats'), { type: 'startChats', action: 'compare', agents: ['claude', 'codex'], tabId: 'a',
 		parts: [{ type: 'text', text: 'How should filters survive navigation?' }] });
 	await deliver({ type: 'comparisonSent', tabId: 'a' });
 	await deliver({ type: 'startChatsDone', tabId: 'a' });
-	await state('c', [], { comparison: true, ...checkout });
+	await state('c', [], { comparison: true });
 	await updateGit(repo, false, 'c');
 	await deliver({ type: 'showComparison', tabId: 'c' });
 	assert.equal((await call('comparison')).open, true);
@@ -287,8 +249,7 @@ try {
 	assert.equal((await call('comparison')).open, false);
 	await page.click('#compare-answers');
 	const answers = [
-		{ ...items[0], id: 'c', agent: 'claude', worktree: 'active', changes: { summary: { files: 2, additions: 13, deletions: 5 } },
-			question: 'How should filters survive navigation?', text: 'Put **shareable filters** in the URL. Preserve the search parameters when navigating back.' },
+		{ ...items[0], id: 'c', agent: 'claude', question: 'How should filters survive navigation?', text: 'Put **shareable filters** in the URL. Preserve the search parameters when navigating back.' },
 		{ ...items[1], id: 'd', agent: 'codex', text: 'Use the router to update the query string.\n\n1. Parse filters on load.\n2. Test back navigation.', waiting: true },
 	];
 	await deliver({ type: 'answers', tabId: 'c', answers });
@@ -301,26 +262,9 @@ try {
 		const [first, second] = await page.locator('#answers > section').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().x));
 		assert.equal(first === second, width < 600);
 	}
-	await updateGit({ kind: 'no-commit' }, false, 'c');
-	assert.ok(await page.locator('.answer-apply').first().isDisabled());
-	await updateGit(repo, false, 'c');
-	for (const [selector, action] of [['.answer-diff', 'diff'], ['.answer-apply', 'apply'], ['.discard-answer', 'discard']]) {
-		await page.locator(selector).first().click();
-		assert.deepEqual(await call('worktree'), { type: 'worktree', action, tabId: 'c', id: 'c' });
-	}
 	await page.click('#answers [data-agent=codex]');
 	assert.equal((await call('openAnswer')).id, 'd');
 	assert.equal(await page.locator('footer').isVisible(), true);
-	await state('a', rows, { worktree: 'applied', locked: 'Changes applied. This chat is read-only.' });
-	await updateGit(repo);
-	assert.equal(await page.locator('#send').isDisabled(), true);
-	assert.equal(await page.locator('#input').getAttribute('contenteditable'), 'false');
-	await git.click();
-	assert.equal(await page.locator('[data-tree=apply]').isVisible(), false);
-	assert.equal(await page.locator('[data-tree=discard]').isVisible(), true);
-	await page.keyboard.press('Escape');
-	await state('a', rows, { worktree: 'discarded', locked: 'Worktree discarded.' });
-	assert.equal(await git.isVisible(), false);
 	await state('a', rows);
 	await page.click('#context');
 	await page.click('[data-agent-action=continue]');
