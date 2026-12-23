@@ -66,14 +66,6 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		<header><h2 id="session-menu-title"></h2><button type="button" class="icon-button" id="history-close" aria-label="Close sessions" hidden>${icon('M6 6l12 12M18 6 6 18')}</button></header>
 		<input id="history-search" type="search" aria-label="Filter session history" placeholder="Find a session…" hidden>
 		<div id="session-choices" class="menu-choices"></div>
-		<label id="session-location" hidden>
-			${gitIcon}
-			<select id="isolation" aria-label="Working folder for the new session">
-				<option value="shared">Current folder</option>
-				<option value="changes">Worktree with local changes</option>
-				<option value="head">Worktree from HEAD</option>
-			</select>
-		</label>
 		<p id="history-status" role="status"></p>
 		<button id="history-settings" class="agent-settings-link" type="button" hidden>Open agent settings</button>
 		<p id="no-matches" hidden>No sessions found.</p>
@@ -138,17 +130,9 @@ export function chatHtml(web: vscode.Webview, media: vscode.Uri, scripts: vscode
 		</form>
 		<section id="git-panel" class="popover git-panel" role="tooltip" hidden>
 			<div id="git-details"></div>
-			<div id="git-actions" hidden>
-				<div id="worktree-actions" class="menu-choices" hidden>
-					<button type="button" data-tree="diff">View Changes</button>
-					<button type="button" data-tree="open">Open Worktree</button>
-					<button type="button" data-tree="apply">Apply Changes</button>
-					<button type="button" data-tree="discard">Discard Worktree…</button>
-				</div>
-				<div class="setup-actions">
-					<button type="button" id="git-refresh">Refresh</button>
-					<button type="button" id="git-init" hidden>Initialize Repository…</button>
-				</div>
+			<div id="git-actions" class="setup-actions" hidden>
+				<button type="button" id="git-refresh">Refresh</button>
+				<button type="button" id="git-init" hidden>Initialize Repository…</button>
 			</div>
 		</section>
 		<section id="context-panel" class="popover menu-choices" aria-labelledby="context-title" hidden>

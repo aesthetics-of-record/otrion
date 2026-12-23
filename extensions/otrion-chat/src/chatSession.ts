@@ -13,8 +13,6 @@ import { toggleServer, type AgentServer, type NativeCommand } from './agentCli';
 import { installedTools } from './agentPlugins';
 import { sessionActions, sessionMenuModel, resolveResources, type SessionAction, type SessionAccess, type SessionChange } from './sessionActions';
 import { reviewEdit } from './editReview';
-import type { SessionWorktree } from './sessionWorktree';
-import { worktreeFile } from './worktrees';
 
 class AgentSetupError extends Error {}
 
@@ -94,7 +92,8 @@ export interface SessionRecord {
 	ordinal?: number;
 	cwd?: string;
 	title?: string;
-	worktree?: SessionWorktree;
+	/** Rows from before this chat left its Git worktree. The agent's current session does not replay them. */
+	earlierRows?: number;
 	/** The first question was sent to multiple independent chats. */
 	comparison?: string;
 }
@@ -121,8 +120,6 @@ export interface SessionHost {
 	/** How other windows name this session. */
 	label?(): string;
 	notify?(notice: SessionNotice, detail?: string): void;
-	unavailable?(): string | undefined;
-	validateFolder?(): Promise<void>;
 }
 
 /** The part of a running session that only its window knew. */
@@ -144,7 +141,9 @@ function emptyWorkspace(context: vscode.ExtensionContext) {
 export function inSessionWorkspace(context: vscode.ExtensionContext, cwd: string | undefined) {
 	if (!cwd || !isAbsolute(cwd)) { return false; }
 	if (!vscode.workspace.workspaceFolders?.length) { return relative(emptyWorkspace(context).fsPath, cwd) === ''; }
-	return !!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(resolve(cwd)));
+	const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(resolve(cwd)));
+	// Versions up to 0.4 could run agents in checkouts under .git, which are not part of the project.
+	return !!folder && !relative(folder.uri.fsPath, cwd).split(sep).includes('otrion-worktrees');
 }
 
 export async function workspaceDirectory(context: vscode.ExtensionContext) {
@@ -213,9 +212,8 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	function metadata() {
 		return { decision: client?.requests.current, options, commands, configuring, optionRequest, recordedModel: record.recordedModel, connected: !!client && !client.closed,
-			folders: workspaceFolders(), canMove: movable(), locked: host.unavailable?.(), activeChildren: activeChildren(),
-			worktree: record.worktree && (record.worktree.state ?? 'active'),
-			workspace: record.worktree ? basename(record.worktree.project) : record.cwd ? basename(record.cwd) : defaultFolder()?.name, cwd: sessionDirectory() };
+			folders: workspaceFolders(), canMove: movable(), activeChildren: activeChildren(),
+			workspace: record.cwd ? basename(record.cwd) : defaultFolder()?.name, cwd: sessionDirectory() };
 	}
 
 	function sessionDirectory() {
@@ -227,7 +225,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 
 	/** Agents keep a conversation under one working directory, so a session can only change folder before its first prompt. */
 	function movable() {
-		return !record.worktree && !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
+		return !turn && !disposed && (!record.remoteId || !!record.pendingFirstPrompt);
 	}
 
 	function setFolder(path: unknown) {
@@ -378,9 +376,6 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	async function connect(id: AgentId, pendingMessage?: ChatMessage) {
-		const unavailable = host.unavailable?.();
-		if (unavailable) { throw new Error(unavailable); }
-		await host.validateFolder?.();
 		if (client && !client.closed && authRevision === connectedRevision) { return client; }
 		const revision = authRevision;
 		disconnect();
@@ -389,7 +384,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		const launch = await store.launch(id);
 		const command = launch && await store.sessionCommand(id, launch);
 		const launcher = command && await host.launcher?.();
-		if (disposed || turn?.cancelled || host.unavailable?.() || !allowed(id) || !vscode.workspace.isTrusted) {
+		if (disposed || turn?.cancelled || !allowed(id) || !vscode.workspace.isTrusted) {
 			throw new Error('Agent session cancelled.');
 		}
 		if (!command) {
@@ -424,7 +419,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 			}
 			if (loading.rows?.length) {
 				restoreContexts(messages, loading.rows);
-				messages.length = 0;
+				messages.length = Math.min(messages.length, record.earlierRows ?? 0);
 				for (const message of loading.rows) { messages.push(message); }
 				if (pendingMessage) { messages.push(pendingMessage); }
 			}
@@ -518,7 +513,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	}
 
 	function configure(change?: { id: string; value: unknown; request?: number }, folder?: string) {
-		if (turn || host.unavailable?.() || !allowed(selected) || !vscode.workspace.isTrusted) {
+		if (turn || !allowed(selected) || !vscode.workspace.isTrusted) {
 			acknowledge(change);
 			snapshot();
 			return Promise.resolve();
@@ -640,8 +635,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				parts.push({ type: 'image', mimeType: part.mimeType, data: part.data });
 				images.push({ label: typeof part.name === 'string' && part.name ? part.name : 'Image', image: 'data:' + part.mimeType + ';base64,' + part.data });
 			} else if (part?.type === 'resource_link' && typeof part.uri === 'string' && part.uri.startsWith('file://')) {
-				const path = vscode.Uri.parse(part.uri).fsPath;
-				const file = record.worktree ? worktreeFile(record.worktree.tree, record.worktree.project, path) : path;
+				const file = vscode.Uri.parse(part.uri).fsPath;
 				const lines = mentionedLines(part.uri);
 				const link = { type: 'resource_link', uri: pathToFileURL(file).href + (lines ? '#' + lineFragment(...lines) : ''),
 					name: mentionName(basename(file) || file, lines) } as const;
@@ -674,7 +668,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 		// Messages sent while an option change is applied use the new option.
 		while (configuring && !disposed) { await configuration; }
 		if (disposed) { return; }
-		if (!allowed(selected) || !vscode.workspace.isTrusted || host.unavailable?.() || !Array.isArray(input)) {
+		if (!allowed(selected) || !vscode.workspace.isTrusted || !Array.isArray(input)) {
 			snapshot();
 			return;
 		}
@@ -710,7 +704,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 				return;
 			}
 			const content = await withSelections(parts, session.supportsEmbeddedContext);
-			if (active.cancelled || disposed || !allowed(id) || !vscode.workspace.isTrusted || host.unavailable?.()) { return; }
+			if (active.cancelled || disposed || !allowed(id) || !vscode.workspace.isTrusted) { return; }
 			record.pendingFirstPrompt = false;
 			if (queuedId) { removeQueued(queuedId); }
 			record.updatedAt = new Date().toISOString();
@@ -963,8 +957,7 @@ export function createSession(context: vscode.ExtensionContext, store: AgentStor
 	function select() {
 		// The webview may be showing another session.
 		sendFullTranscript = true;
-		if (host.unavailable?.()) { snapshot(); }
-		else if (!client || client.closed || authRevision !== connectedRevision) { void configure(); }
+		if (!client || client.closed || authRevision !== connectedRevision) { void configure(); }
 		else { snapshot(); }
 	}
 	async function retrySetup() {

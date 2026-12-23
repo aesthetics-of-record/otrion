@@ -23,13 +23,6 @@ let readingImages = false;
 let agentName = '';
 let selectedAgent = '';
 const starting = new Set<string>();
-function worktreeRequirement(kind?: string) {
-	if (kind === 'no-commit') { return 'Make the first commit to use worktrees.'; }
-	if (kind === 'unavailable') { return 'Git is unavailable in this folder.'; }
-	return 'Open a Git repository with a commit to use worktrees.';
-}
-const checkingGit = 'Checking Git status…';
-let worktreeBlock = checkingGit;
 let connectionIssue: 'setup' | 'connection' | undefined;
 const statusLabel = element('status');
 let allowed = false;
@@ -51,9 +44,7 @@ interface SessionMetadata {
 	/** Whether the session can still move to another folder. */
 	canMove?: boolean;
 	cwd?: string;
-	locked?: string;
 	activeChildren?: boolean;
-	worktree?: 'active' | 'applied' | 'discarded';
 }
 let metadata: SessionMetadata = { options: [], configuring: false, connected: false };
 const modelButton = element<HTMLButtonElement>('model');
@@ -121,12 +112,7 @@ function updateMetadata(data: SessionMetadata) {
 	const commandsChanged = metadata.commands !== data.commands && JSON.stringify(metadata.commands) !== JSON.stringify(data.commands);
 	if (metadata.cwd !== data.cwd) { composerGit.render(); }
 	metadata = data;
-	element('git').classList.toggle('isolated', !!data.worktree);
-	element('git').hidden = !trusted || data.worktree === 'discarded';
-	element('worktree-actions').hidden = !data.worktree || data.worktree === 'discarded';
-	const apply = element('worktree-actions').querySelector<HTMLButtonElement>('[data-tree=apply]')!;
-	apply.hidden = data.worktree !== 'active';
-	updateWorktreeActions();
+	element('git').hidden = !trusted;
 	if (commandsChanged && !suggestions.hidden && input.textContent.startsWith('/')) { suggest(); }
 	const { connected, configuring } = data;
 	const options = shownOptions(data.options);
@@ -227,7 +213,6 @@ function beginConfiguration() {
 
 type SessionChoice = { id: string; label: string; detail?: string; cwd?: string; agent?: string; updatedAt?: string; active?: boolean };
 const composerGit = createGitIndicator();
-const isolation = element<HTMLSelectElement>('isolation');
 const sessionTools = createSessionTools();
 const agentDraft = createAgentDraft();
 const comparison = createComparison();
@@ -312,8 +297,7 @@ function renderSessionChoices(sidebar = false) {
 					sessionMenu.hidden = true;
 					element('home-new').setAttribute('aria-expanded', 'false');
 				}
-				post(starting ? { type: 'newSession', id: item.id, isolation: isolation.value }
-					: { type: 'openHistory', sidebar, id: item.id });
+				post(starting ? { type: 'newSession', id: item.id } : { type: 'openHistory', sidebar, id: item.id });
 			});
 		}
 		const note = starting ? '' : date.age;
@@ -353,9 +337,9 @@ element('history-close').addEventListener('click', () => {
 });
 document.addEventListener('keydown', event => {
 	const panel = event.target instanceof Element ? event.target.closest('.popover') : null;
-	if (!panel || event.target instanceof HTMLSelectElement || panel.id === 'session-actions' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { return; }
+	if (!panel || panel.id === 'session-actions' || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) { return; }
 	if (event.target === historySearch && (event.key === 'Home' || event.key === 'End')) { return; }
-	const items = Array.from(panel.querySelectorAll<HTMLElement>('button:enabled, summary, input:enabled, select:enabled')).filter(el => el.checkVisibility());
+	const items = Array.from(panel.querySelectorAll<HTMLElement>('button:enabled, summary, input:enabled')).filter(el => el.checkVisibility());
 	if (!items.length) { return; }
 	const index = items.indexOf(document.activeElement as HTMLElement);
 	const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
@@ -368,31 +352,13 @@ function showPanel(which?: 'model' | 'context' | 'mode') {
 	composerGit.close();
 	sessionTools.close();
 	hideSuggestions();
-	if (!sessionMenu.hidden) { post({ type: menuKind === 'history' ? 'endHistory' : 'endNewSession' }); }
+	if (!sessionMenu.hidden && menuKind === 'history') { post({ type: 'endHistory' }); }
 	sessionMenu.hidden = true;
 	element('home-new').setAttribute('aria-expanded', 'false');
 	closeChoices();
 	for (const id of ['model', 'context', 'mode']) {
 		element(id + '-panel').hidden = id !== which;
 		element(id).setAttribute('aria-expanded', String(id === which));
-	}
-}
-
-function updateSessionLocation(project?: string, gitKind?: string) {
-	element('session-location').title = project ?? worktreeRequirement(gitKind);
-	isolation.disabled = !project;
-	// Never turn an isolated selection into a shared chat behind the user's back.
-	if (!project && isolation.value !== 'shared') { showPanel(); }
-}
-
-function updateWorktreeActions() {
-	for (const item of element('answers').querySelectorAll<HTMLButtonElement>('.answer-changes button, .discard-answer')) {
-		item.disabled = !!worktreeBlock;
-	}
-	for (const item of element('worktree-actions').querySelectorAll<HTMLButtonElement>('[data-tree]')) {
-		const changesFiles = item.dataset.tree === 'apply' || item.dataset.tree === 'discard';
-		item.disabled = !!worktreeBlock || (changesFiles && (busy || metadata.activeChildren || metadata.configuring || starting.has(tabId)));
-		item.title = worktreeBlock;
 	}
 }
 
@@ -445,7 +411,7 @@ function createGitIndicator() {
 		panel.setAttribute('aria-labelledby', 'git-title');
 		trigger.setAttribute('aria-expanded', 'true');
 		panel.hidden = actions.hidden = false;
-		actions.querySelector<HTMLButtonElement>(element('worktree-actions').hidden || worktreeBlock ? '#git-refresh' : '[data-tree=diff]')?.focus();
+		element('git-refresh').focus();
 	});
 	element('git-refresh').addEventListener('click', () => post({ type: 'refreshGit' }));
 	element('git-init').addEventListener('click', () => {
@@ -453,23 +419,15 @@ function createGitIndicator() {
 		post({ type: 'initGit' });
 	});
 	window.addEventListener('focus', () => { if (tabId) { post({ type: 'refreshGit' }); } });
-	for (const button of actions.querySelectorAll<HTMLButtonElement>('button[data-tree]')) {
-		button.addEventListener('click', () => {
-			close();
-			post({ type: 'worktree', action: button.dataset.tree });
-		});
-	}
 
 	return {
 		close,
-		render(git?: import('../gitState').GitState, cwd?: string, canInit = false, canIsolate = false) {
-			const key = JSON.stringify([git, cwd, canInit, canIsolate, metadata.worktree, metadata.workspace]);
+		render(git?: import('../gitState').GitState, cwd?: string, canInit = false) {
+			const key = JSON.stringify([git, cwd, canInit]);
 			if (key === rendered) { return; }
 			rendered = key;
-			worktreeBlock = !git ? checkingGit : git.kind === 'repo' && canIsolate ? '' : worktreeRequirement(git.kind);
-			updateWorktreeActions();
 			trigger.toggleAttribute('disabled', !git);
-			element('git-init').hidden = git?.kind !== 'none' || !canInit || !!metadata.worktree;
+			element('git-init').hidden = git?.kind !== 'none' || !canInit;
 			if (!git || trigger.hidden) {
 				close();
 				details.replaceChildren();
@@ -478,14 +436,12 @@ function createGitIndicator() {
 				return;
 			}
 			trigger.dataset.kind = git.kind;
-			const title = git.kind === 'repo'
-				? metadata.worktree ? 'Worktree · ' + metadata.workspace + ' · ' + git.branch : 'Git: ' + git.branch + ' · ' + git.root
+			const title = git.kind === 'repo' ? 'Git: ' + git.branch + ' · ' + git.root
 				: git.kind === 'no-commit' ? 'Git repository has no commits'
 					: git.kind === 'none' ? 'Git is off for this folder' : 'Git is unavailable';
 			trigger.setAttribute('aria-label', title);
 			const heading = chatLabel('h2', title);
 			heading.id = 'git-title';
-			if (metadata.worktree && cwd) { heading.title = cwd; }
 			details.replaceChildren(heading);
 			if (git.reason) { details.append(chatLabel('p', git.reason)); }
 			if (git.kind !== 'repo' && cwd) { details.append(chatLabel('p', cwd, 'git-path')); }
@@ -567,32 +523,30 @@ document.addEventListener('keydown', event => {
 const defaultPlaceholder = input.getAttribute('aria-placeholder')!;
 const composerPlaceholder = document.querySelector<HTMLElement>('.composer-placeholder')!;
 function updateComposer() {
-	const locked = metadata.locked;
 	const multiple = agentDraft.targets;
 	const startingChats = starting.has(tabId);
-	const blocked = !!(multiple || metadata.worktree) && !!worktreeBlock;
 	contextButton.disabled = startingChats;
-	element<HTMLButtonElement>('recipients').disabled = startingChats || blocked;
+	element<HTMLButtonElement>('recipients').disabled = startingChats;
 	for (const button of document.querySelectorAll<HTMLButtonElement>('.draft-extra .icon-button')) { button.disabled = startingChats; }
-	element('transfer-draft').querySelector('textarea')!.readOnly = startingChats || !!locked;
-	input.contentEditable = loaded && !locked && !startingChats ? 'plaintext-only' : 'false';
+	element('transfer-draft').querySelector('textarea')!.readOnly = startingChats;
+	input.contentEditable = loaded && !startingChats ? 'plaintext-only' : 'false';
 	const hasDraft = !!(attachedImages.length || input.textContent.trim());
 	send.hidden = busy && !hasDraft;
 	const action = multiple ? 'Ask ' + multiple.agents.length + ' agents' : busy ? 'Queue message' : 'Send message';
-	send.title = blocked ? worktreeBlock : action + ' (Enter)';
+	send.title = action + ' (Enter)';
 	send.setAttribute('aria-label', action);
-	const hint = locked || (blocked && worktreeBlock !== checkingGit ? worktreeBlock : multiple ? 'Ask the same question in separate worktrees…' : busy ? 'Queue a follow-up…' : defaultPlaceholder);
+	const hint = multiple ? 'Ask every agent the same question…' : busy ? 'Queue a follow-up…' : defaultPlaceholder;
 	input.setAttribute('aria-placeholder', hint);
 	composerPlaceholder.textContent = hint;
 	composerPlaceholder.hidden = readDraft(input).length > 0;
 	// Messages sent during an option change wait for it in the session.
-	send.disabled = startingChats || blocked || !!multiple && (busy || !!metadata.activeChildren || metadata.configuring) || !!locked || readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
+	send.disabled = startingChats || !!multiple && (busy || !!metadata.activeChildren || metadata.configuring) || readingImages || connectionIssue === 'setup' || !allowed || !trusted || (!attachedImages.length && !input.textContent.trim()) || !loaded;
 	for (const item of contextPanel.querySelectorAll<HTMLButtonElement>('button[data-add]')) {
-		item.disabled = !!locked || !allowed || !trusted || !loaded || (item.dataset.add === 'image' && readingImages);
+		item.disabled = !allowed || !trusted || !loaded || (item.dataset.add === 'image' && readingImages);
 	}
 	stopButton.hidden = !busy;
-	modeButton.hidden = modelButton.hidden = !!multiple || !!locked;
-	modeButton.disabled = modelButton.disabled = startingChats || blocked || !allowed || !trusted || connectionIssue === 'setup';
+	modeButton.hidden = modelButton.hidden = !!multiple;
+	modeButton.disabled = modelButton.disabled = startingChats || !allowed || !trusted || connectionIssue === 'setup';
 }
 
 /** While the agent waits on the user, the status line says so instead of disappearing. */
@@ -982,7 +936,6 @@ window.addEventListener('message', ({ data, origin }) => {
 		comparison.show();
 	} else if (data.type === 'answers' && data.tabId === tabId) {
 		comparison.render(data.answers);
-		updateWorktreeActions();
 	} else if (data.type === 'restoreDraft') {
 		if (data.tabId === tabId && !input.textContent && !attachedImages.length) {
 			renderDraft(data.parts);
@@ -1022,8 +975,6 @@ window.addEventListener('message', ({ data, origin }) => {
 		sessionTools.installed(data.key, data.entries, data.warning);
 	} else if (data.type === 'sessionActionResult' && data.tabId === tabId) {
 		sessionTools.result(data);
-	} else if (data.type === 'sessionLocation' && !sessionMenu.hidden && menuKind === 'new') {
-		updateSessionLocation(data.project, data.gitKind);
 	} else if (data.type === 'sessionMenu') {
 		const dismiss = !sessionMenu.hidden && menuKind === data.menu && sessionMenu.classList.contains('from-home') === !!data.home;
 		showPanel();
@@ -1037,10 +988,6 @@ window.addEventListener('message', ({ data, origin }) => {
 		historySearch.hidden = menuKind !== 'history';
 		element('history-close').hidden = historySearch.hidden;
 		element('session-menu-title').textContent = menuKind === 'new' ? 'New session' : 'Sessions';
-		element('session-location').hidden = menuKind !== 'new';
-		isolation.options[0].textContent = data.fromWorktree ? 'Project folder' : 'Current folder';
-		isolation.value = data.project && data.parallel ? 'changes' : 'shared';
-		updateSessionLocation(data.project, data.gitKind);
 		renderSessionChoices();
 		sessionMenu.classList.toggle('from-home', !!data.home);
 		element('home-new').setAttribute('aria-expanded', String(!!data.home));
@@ -1059,9 +1006,7 @@ window.addEventListener('message', ({ data, origin }) => {
 		refreshSidebar(true);
 	} else if (data.type === 'gitState') {
 		if (data.tabId === tabId && (!metadata.cwd || data.cwd === metadata.cwd)) {
-			composerGit.render(data.git, data.cwd, data.canInit, data.canIsolate);
-			sessionTools.update(selectedAgent);
-			updateComposer();
+			composerGit.render(data.git, data.cwd, data.canInit);
 		}
 	} else if (data.type === 'empty') {
 		element('agent-drop').hidden = true;

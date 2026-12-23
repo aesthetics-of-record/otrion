@@ -139,7 +139,7 @@ footer > form:focus-within { border-color: var(--vscode-focusBorder); }
 .git-panel p { font-size: 12px; color: var(--vscode-foreground); }
 .git-panel .git-path { font: 11px/1.5 var(--mono); color: var(--vscode-descriptionForeground); }
 #git-panel { position-anchor: --git-trigger; bottom: calc(anchor(top) + 4px); }
-#git-actions .setup-actions { justify-content: end; }
+#git-actions { justify-content: end; }
 #git-refresh { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 #git-refresh:hover { background: var(--vscode-button-secondaryHoverBackground); }
 #model-options label { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; font-size: 12px; }
@@ -600,30 +600,6 @@ body {
 .decision-receipt { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; margin: 6px 4px; }
 .decision-receipt svg { width: 14px; height: 14px; }
 
-/* New sessions offer isolation only in a repository with a commit. */
-#session-location {
-	display: flex; gap: 8px; align-items: center; padding: 8px 4px 0; margin-top: 4px;
-	color: var(--muted); border-top: 1px solid var(--line); font-size: 12px;
-}
-#isolation {
-	flex: 1; min-width: 0; padding: 4px 0; border: 0; border-radius: 4px;
-	background: transparent; font: inherit; text-overflow: ellipsis; cursor: pointer;
-}
-#isolation option { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); }
-#isolation:enabled:hover { background: var(--vscode-toolbar-hoverBackground); }
-#git.isolated { color: var(--accent); }
-@media (min-width: 288px) {
-	#git.isolated { display: inline-flex; align-items: center; gap: 4px; width: auto; padding-inline: 4px; }
-	#jump-request[hidden] + #git.isolated[data-kind=repo]::after { content: 'Worktree'; font-size: 11px; }
-}
-@media (min-width: 288px) and (max-width: 359px) {
-	.controls:has(#git.isolated) { gap: 2px; }
-	.controls:has(#git.isolated) :is(#mode, #model, #git) { padding-inline: 3px; }
-	.controls:has(#git.isolated) #mode { flex-shrink: 0; max-width: 30%; }
-}
-#worktree-actions { margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--line); }
-#worktree-actions [data-tree=discard] { color: var(--vscode-errorForeground); }
-
 .agent-choice .agent-icon { flex: none; }
 .agent-choice[aria-pressed=true]::after { content: '✓'; color: var(--accent); }
 .draft-extra {
@@ -648,7 +624,7 @@ body {
 #recipients svg { height: 12px; width: 12px; }
 
 /* The comparison replaces the thread and composer until the user chooses a conversation. */
-#compare-answers, #answers > section > header > button:first-child {
+#compare-answers, #answers > section > button {
 	display: flex; align-items: center; gap: 8px; border-radius: 4px;
 	padding: 4px 8px; text-align: left; font-size: 12px; min-height: 28px;
 }
@@ -658,19 +634,8 @@ body {
 #compare-question { margin: 8px 4px 16px; font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
 #answers { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 284px), 1fr)); }
 #answers > section { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; }
-#answers > section > header { display: flex; align-items: center; justify-content: space-between; }
-#answers > section > header > button:first-child { font-weight: 600; min-width: 0; }
-#answers > section > header > button:first-child span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.discard-answer { color: var(--muted); flex: none; }
-.discard-answer svg { width: 14px; height: 14px; }
-.discard-answer:hover { color: var(--vscode-errorForeground); }
-.answer-changes, .answer-diff { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.answer-changes { margin-top: 8px; justify-content: space-between; }
-.answer-changes button { padding: 4px 8px; font-size: 12px; border-radius: 4px; }
-.answer-diff { color: var(--muted); font-variant-numeric: tabular-nums; }
-.answer-diff .added { color: var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-testing-iconPassed)); }
-.answer-diff .removed { color: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-errorForeground)); }
-.answer-apply { color: var(--accent); }
+#answers > section > button { font-weight: 600; max-width: 100%; }
+#answers > section > button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #answers small { color: var(--muted); font-size: 12px; display: block; overflow-wrap: anywhere; margin: 4px 8px; }
 #answers small:empty { display: none; }
 #answers .waiting { color: var(--vscode-editorWarning-foreground); }

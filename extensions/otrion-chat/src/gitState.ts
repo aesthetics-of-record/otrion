@@ -27,7 +27,7 @@ const execute = promisify(execFile);
 /** One read-only process for the root, a verified commit and its symbolic ref. */
 async function detect(cwd: string, run: typeof execute): Promise<GitState> {
 	try {
-		// Check .git relative to this checkout. Otrion keeps linked checkouts under the parent's .git.
+		// Check .git relative to this checkout. A linked checkout can live under another repository's .git.
 		const { stdout } = await run('git', ['rev-parse', '--show-prefix', '--show-toplevel', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD', '--'], {
 			cwd, windowsHide: true, timeout: 3000, env: { ...gitEnvironment(), LC_ALL: 'C', GIT_NO_LAZY_FETCH: '1' },
 		});

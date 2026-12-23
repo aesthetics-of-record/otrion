@@ -4,7 +4,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { agents } from './agentCatalog';
 import type { SessionRecord } from './chatSession';
 import type { ChatMessage, PromptContext } from './transcript';
-import { sessionDiff, trackedChanges, worktreeDiff, type Worktree } from './worktrees';
+import { sessionDiff, trackedChanges } from './reviewDiff';
 
 export type TransferKind = 'review' | 'continue';
 
@@ -60,7 +60,7 @@ function conversation(rows: readonly ChatMessage[], review: boolean) {
 }
 
 /** Build a local draft. Nothing is sent to the destination until the user submits it. */
-export async function transferDraft(source: SessionRecord, cwd: string, kind: TransferKind, snapshot?: Worktree) {
+export async function transferDraft(source: SessionRecord, cwd: string, kind: TransferKind) {
 	const review = kind === 'review';
 	const name = agents[source.agent].name;
 	const { files, snapshots } = editedFiles(source.messages, cwd);
@@ -74,15 +74,13 @@ export async function transferDraft(source: SessionRecord, cwd: string, kind: Tr
 		let patch = '';
 		let tracked = '';
 		try {
-			if (source.worktree) { patch = await worktreeDiff(source.worktree.tree, true, snapshot); }
-			else if (files.length) { patch = await sessionDiff(snapshot?.cwd ?? cwd, files); }
-			else { tracked = await trackedChanges(snapshot?.cwd ?? cwd); }
+			if (files.length) { patch = await sessionDiff(cwd, files); }
+			else { tracked = await trackedChanges(cwd); }
 		} catch {
 			// Edits reported over ACP also work outside Git and after a commit.
 		}
 		if (patch) {
-			const scope = source.worktree ? 'Worktree changes since creation' : 'Current changes in these files vs HEAD (may include unrelated edits)';
-			sections.push(scope + '\n' + clipped(patch, 24000));
+			sections.push('Current changes in these files vs HEAD (may include unrelated edits)\n' + clipped(patch, 24000));
 		} else if (snapshots.length) {
 			sections.push('Recorded edits (check against the current files)\n' + clipped(snapshots.join('\n\n'), 24000));
 		} else if (tracked) {

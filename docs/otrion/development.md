@@ -165,21 +165,17 @@ Use **+** in the composer to choose another installed, enabled agent. Each chat 
 
 | Action | What happens |
 | --- | --- |
-| **Review with** | Opens a draft in a separate worktree with the latest exchange, reported edits and a diff when available. The draft asks for a review without edits. |
-| **Continue with** | Opens a draft in the same folder or worktree with the original request, recent conversation and edited paths. Long conversations are shortened. |
-| **Compare answers** | Starts with the current agent and one other selected. Choose **Done** and send the question. Each agent gets a fresh chat, the same attachments and its own worktree from one snapshot. |
+| **Review with** | Opens a draft in the same folder with the latest exchange, reported edits and a diff when available. The draft asks for a review without edits. |
+| **Continue with** | Opens a draft in the same folder with the original request, recent conversation and edited paths. Long conversations are shortened. |
+| **Compare answers** | Starts with the current agent and one other selected. Choose **Done** and send the question. Each agent gets a fresh chat in the same folder with the same attachments, and is asked to answer without editing files. |
 
-Review and handoff drafts stay local until you send them. Expand the attached context to inspect, edit or remove it. Otrion omits tool logs, internal reasoning and approval forms. Review diffs in a regular folder cover reported files against HEAD and can include earlier edits. If no paths were reported, the draft lists tracked changes when available. In a managed worktree the diff covers changes since creation.
+Review and handoff drafts stay local until you send them. Expand the attached context to inspect, edit or remove it. Otrion omits tool logs, internal reasoning and approval forms. Review diffs cover reported files against HEAD and can include earlier edits. If no paths were reported, the draft lists tracked changes when available. Without Git, the draft uses the edits recorded in the chat.
 
-Answers appear together as they arrive. Select an agent's name to answer a request or continue that chat. **Compare answers** returns to the original replies. The file count opens the current diff. **Apply** copies that agent's changes back after confirmation. The trash icon discards only the selected worktree after confirmation.
+Answers appear together as they arrive. Select an agent's name to answer a request or continue that chat. **Compare answers** returns to the original replies.
 
-### Independent sessions and Git worktrees
+Chats share the project's files, so avoid asking two agents to edit at the same time. The request to answer without editing is an instruction. Each agent's permissions still decide what it can change.
 
-**New Session** uses the current project folder by default. If another agent is working there or you start from a worktree, **Worktree with local changes** is selected automatically. You can also choose **Worktree from HEAD** for a clean checkout. Worktrees, reviews and comparisons require a trusted workspace with Git and at least one commit. Other chats and handoffs remain available without Git.
-
-Reviews, comparisons and worktrees with local changes use the files saved on disk, including staged, unstaged and non-ignored untracked files. Save editor buffers first. The original index stays intact. Worktrees separate working files and share Git history. Agent permissions still govern access to files and commands.
-
-Select the highlighted Git icon to **View Changes** or **Open Worktree** in a separate window. **Apply Changes** checks for overlapping edits and copies only changes since creation back as unstaged edits. If you started a comparison or review inside an existing worktree, its changes go back to that worktree. Chats sharing an applied checkout become read-only. Reopen worktrees from chat history until you confirm **Discard Worktree…**, which deletes the checkout and keeps the conversation.
+Chats created in a Git worktree by version 0.4 or earlier move to the project folder and keep their conversation. The next message starts a new agent session, which does not remember the earlier messages. Otrion leaves those checkouts and any unapplied changes on disk. Run `git worktree list` in the project to find them under `.git/otrion-worktrees`, and `git worktree remove <path>` once you no longer need one.
 
 After compiling the extension, run `node --test extensions/otrion-chat/test/*.test.{cjs,ts}` in Bash or Zsh to check chat behavior. To check the UI, run `node extensions/otrion-chat/test/checkChatUi.ts` with Playwright Chromium installed. Pass a directory to save screenshots of the chat interactions and layouts.
 
@@ -222,7 +218,7 @@ To offer a local stdio MCP program, set `otrion.chat.stdioMcpServers` in **User 
 
 | Location | Purpose |
 | --- | --- |
-| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` runs background sessions. `chatTransfer.ts` prepares cross-agent drafts, `comparison.ts` collects first replies and `worktrees.ts` manages Git checkouts. The desktop build compiles its TypeScript sources. |
+| `extensions/otrion-chat/` | The agent settings page, chat sidebar, and shared ACP client. `agentDaemon.ts` runs background sessions. `chatTransfer.ts` prepares cross-agent drafts, `comparison.ts` collects first replies and `reviewDiff.ts` reads the diff for a review. The desktop build compiles its TypeScript sources. |
 | `extensions/otrion-*/` | Add product features as extensions. For example, a model provider can live in its own extension, and a chat interface can use the VS Code Chat API. If an extension gains package dependencies, register it in the root `pnpm-workspace.yaml` and update the lockfile. |
 | `product.json` | Configure the application name, data directories, URL scheme, and platform-specific application identifiers. |
 | `src/vs/workbench/contrib/` | Add workbench UI that requires changes to the editor shell. Keep core changes in feature-specific commits so they are easier to review during upstream merges. |

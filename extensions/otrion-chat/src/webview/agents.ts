@@ -46,10 +46,9 @@ function renderAgentChoices(panel: HTMLElement, action: string, items: AgentChoi
 			placeRange(input, lastCaret);
 		});
 		controls.append(done);
-		panel.append(chatLabel('p', 'Each agent gets a separate worktree with your saved changes.'), controls);
+		panel.append(chatLabel('p', 'Each agent answers in a new chat and is asked not to edit files.'), controls);
 	} else {
-		const note = action === 'review' ? 'Review in a separate worktree. Check the draft before sending.' : 'Continue in the same folder. Check the draft before sending.';
-		panel.append(chatLabel('p', note));
+		panel.append(chatLabel('p', 'Opens a draft in the same folder. Check it before sending.'));
 	}
 	panel.querySelector<HTMLButtonElement>('.agent-choice')?.focus();
 }
@@ -147,40 +146,10 @@ function createComparison() {
 		});
 		const status = document.createElement('small');
 		status.setAttribute('role', 'status');
-		const header = document.createElement('header');
-		const discard = chatLabel('button', '', 'icon-button discard-answer');
-		discard.title = 'Discard ' + answer.label + ' worktree…';
-		discard.setAttribute('aria-label', discard.title);
-		discard.append(chatGlyph('remove'));
-		header.append(button, discard);
-		const actions = chatLabel('div', '', 'answer-changes');
-		const diff = chatLabel('button', '', 'answer-diff');
-		diff.title = 'View changes from ' + answer.label;
-		const apply = chatLabel('button', 'Apply', 'answer-apply');
-		apply.title = 'Apply changes from ' + answer.label;
-		actions.append(diff, apply);
-		for (const [control, action] of [[diff, 'diff'], [apply, 'apply'], [discard, 'discard']] as const) {
-			control.addEventListener('click', () => post({ type: 'worktree', id: answer.id, action }));
-		}
-		entry.append(header, status, chatLabel('div', '', 'message-body markdown-body'), actions);
+		entry.append(button, status, chatLabel('div', '', 'message-body markdown-body'));
 		cards.set(answer.id, entry);
 		answers.append(entry);
 		return entry;
-	}
-	function renderChanges(entry: HTMLElement, answer: ComparedAnswer) {
-		const { worktree, changes } = answer;
-		const summary = changes?.summary;
-		const controls = entry.querySelector<HTMLElement>('.answer-changes')!;
-		const discard = entry.querySelector<HTMLButtonElement>('.discard-answer')!;
-		discard.hidden = !summary || worktree === 'discarded';
-		controls.hidden = !summary?.files || worktree !== 'active';
-		if (!summary || controls.hidden) { return; }
-		const diff = controls.querySelector<HTMLButtonElement>('.answer-diff')!;
-		const label = summary.files + (summary.files === 1 ? ' file' : ' files');
-		diff.replaceChildren(chatLabel('span', label));
-		if (summary.additions) { diff.append(chatLabel('span', '+' + summary.additions, 'added')); }
-		if (summary.deletions) { diff.append(chatLabel('span', '−' + summary.deletions, 'removed')); }
-		diff.setAttribute('aria-label', diff.title + ' · ' + label);
 	}
 	const rendered = new WeakMap<HTMLElement, string>();
 	return {
@@ -204,10 +173,7 @@ function createComparison() {
 			for (const answer of items) {
 				const entry = cards.get(answer.id) ?? card(answer);
 				const status = entry.querySelector('small')!;
-				const state = answer.worktree === 'discarded' ? 'Worktree discarded' : answer.worktree === 'applied' ? 'Changes applied'
-					: answer.waiting ? 'Needs input' : answer.busy ? 'Working…' : answer.changes?.unavailable ? 'Worktree unavailable'
-						: answer.status || (answer.text ? '' : 'No answer');
-				renderChanges(entry, answer);
+				const state = answer.waiting ? 'Needs input' : answer.busy ? 'Working…' : answer.status || (answer.text ? '' : 'No answer');
 				if (status.textContent !== state) { status.textContent = state; }
 				status.classList.toggle('waiting', !!answer.waiting);
 				if (rendered.get(entry) !== answer.text) {

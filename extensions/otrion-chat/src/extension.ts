@@ -18,9 +18,7 @@ import { TranscriptStore, restoreRecords, type StoredRecord } from './transcript
 import { registerThemeGuide } from './themeGuide';
 import { registerEditReview } from './editReview';
 import { transferDraft } from './chatTransfer';
-import { comparisonAnswer, comparisonTargets, ComparisonChanges } from './comparison';
-import { SessionWorktrees } from './sessionWorktree';
-import { discardWorktree } from './worktrees';
+import { comparisonAnswer, comparisonPrompt, comparisonTargets } from './comparison';
 
 let flushTranscripts: (() => Promise<unknown>) | undefined;
 let parkSessions: (() => Promise<unknown>) | undefined;
@@ -125,7 +123,6 @@ export function activate(context: vscode.ExtensionContext) {
 	let view: vscode.WebviewView | undefined;
 	let header = '';
 	let pendingMenu: { menu: 'new' | 'history'; home: boolean } | undefined;
-	let newProject: { tabId: string; path: string; kind: GitState['kind'] } | undefined;
 	let ready = false;
 	let restoreDrafts = true;
 
@@ -186,12 +183,7 @@ export function activate(context: vscode.ExtensionContext) {
 		const current = view;
 		const { menu, home } = request;
 		const tabId = active;
-		const project = menu === 'new' && vscode.workspace.isTrusted && vscode.workspace.workspaceFolders?.length
-			? records.get(active)?.worktree?.project ?? tabs.get(active)?.cwd ?? await workspaceDirectory(context).catch(() => undefined) : undefined;
-		const [available, git] = await Promise.all([
-			menu === 'new' ? agentChoices().then(result => result.available.map(({ id }) => id)) : [],
-			project && inSessionWorkspace(context, project) ? gitState(project, true) : undefined,
-		]);
+		const available = menu === 'new' ? (await agentChoices()).available.map(({ id }) => id) : [];
 		if (pendingMenu !== request || view !== current) { return; }
 		pendingMenu = undefined;
 		if (tabId !== active) { return; }
@@ -200,21 +192,7 @@ export function activate(context: vscode.ExtensionContext) {
 			return;
 		}
 		const items = available.map(id => ({ id, label: agents[id].name }));
-		newProject = project && git ? { tabId, path: project, kind: git.kind } : undefined;
-		const fromWorktree = !!records.get(tabId)?.worktree;
-		const parallel = fromWorktree || [...tabs.values()].some(tab => tab.cwd === project && (tab.busy || tab.activeChildren));
-		void view.webview.postMessage({ type: 'sessionMenu', menu, items, home, fromWorktree, parallel,
-			project: git?.kind === 'repo' ? project : undefined, gitKind: git?.kind });
-	}
-
-	/** The project can get its first commit or lose its repository while the picker is open. */
-	async function refreshSessionLocation() {
-		const shown = newProject;
-		if (!shown || shown.tabId !== active || !view?.visible) { return; }
-		const kind = vscode.workspace.isTrusted && inSessionWorkspace(context, shown.path) ? (await gitState(shown.path, true)).kind : 'none';
-		if (newProject !== shown || shown.tabId !== active || kind === shown.kind) { return; }
-		shown.kind = kind;
-		void view.webview.postMessage({ type: 'sessionLocation', project: kind === 'repo' ? shown.path : undefined, gitKind: kind });
+		void view.webview.postMessage({ type: 'sessionMenu', menu, items, home });
 	}
 
 	/** Selections waiting for the chat view to load before they join the composer. */
@@ -263,8 +241,7 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 
 	function sessionName(record: SessionRecord) {
-		const name = record.localTitle || record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
-		return record.worktree ? vscode.l10n.t('{0} · Worktree', name) : name;
+		return record.localTitle || record.title || firstPrompt(record.messages) || unloaded.get(record.id)?.preview || agents[record.agent].name + ' Session';
 	}
 	function title(record: SessionRecord) {
 		const name = sessionName(record);
@@ -307,18 +284,18 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 	/** New tabs use their current folder until the agent records a working directory. */
 	function historyDirectory(record: SessionRecord) {
-		const cwd = record.worktree?.project ?? record.cwd ?? tabs.get(record.id)?.cwd;
+		const cwd = record.cwd ?? tabs.get(record.id)?.cwd;
 		return inSessionWorkspace(context, cwd) ? cwd : undefined;
 	}
 	function historyItems(source: SessionHistory) {
 		const known = new Map([...records.values()].filter(record => record.remoteId).map(record => [record.agent + '/' + record.remoteId, record]));
 		const items = [...source.entries].filter(([, info]) => enabledAgents.has(info.agent)).map(([id, info]) => ({
-			id, label: known.get(id)?.worktree ? title(known.get(id)!) : known.get(id)?.localTitle || info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
+			id, label: known.get(id)?.localTitle || info.title || info.sessionId, agent: info.agent, detail: agents[info.agent].name,
 			cwd: info.cwd, updatedAt: known.get(id)?.pendingFirstPrompt ? undefined : known.get(id)?.updatedAt ?? info.updatedAt, active: known.get(id)?.id === active
 		}));
 		if (vscode.workspace.isTrusted) {
 			for (const record of records.values()) {
-				if (!enabledAgents.has(record.agent) || (!tabs.has(record.id) && !record.worktree && !hasTranscript(record))
+				if (!enabledAgents.has(record.agent) || (!tabs.has(record.id) && !hasTranscript(record))
 					|| (record.remoteId && source.entries.has(record.agent + '/' + record.remoteId))) { continue; }
 				const cwd = historyDirectory(record);
 				if (!cwd) { continue; }
@@ -330,44 +307,36 @@ export function activate(context: vscode.ExtensionContext) {
 		return items;
 	}
 
-	const workspaces = new SessionWorktrees(project => !!vscode.workspace.workspaceFolders?.length && inSessionWorkspace(context, project), records,
-		id => tabs.get(id), id => !!drafts.get(id)?.length);
-	const gitViews = new WeakMap<vscode.Webview, { id: string; cwd: string; git?: GitState; canInit?: boolean; canIsolate?: boolean }>();
+	const gitViews = new WeakMap<vscode.Webview, { id: string; cwd: string; git?: GitState; canInit?: boolean }>();
 	const gitTarget = (id: string) => editors.get(id) ?? (id === active ? view : undefined);
 	/** A session can change folder or be replaced while Git or the command registry is responding. */
 	async function refreshGit(id: string, refresh = false) {
 		const target = gitTarget(id);
 		const cwd = tabs.get(id)?.cwd;
 		if (!target?.visible || !cwd || !vscode.workspace.isTrusted) { return; }
-		const checkout = records.get(id)?.worktree;
-		// A discarded chat can still show other answers in the same project.
-		const folder = checkout?.state === 'discarded' ? checkout.project : cwd;
 		const webview = target.webview;
 		const previous = gitViews.get(webview);
 		const same = previous?.id === id && previous.cwd === cwd;
-		if (!refresh && same && previous.git === cachedGitState(folder)) { return; }
+		if (!refresh && same && previous.git === cachedGitState(cwd)) { return; }
 		const request = same ? { ...previous } : { id, cwd };
 		gitViews.set(webview, request);
 		let git: GitState;
 		try {
 			if (!records.get(id)?.cwd && !vscode.workspace.workspaceFolders?.length) { await workspaceDirectory(context); }
-			git = await gitState(folder, refresh || !same);
+			git = await gitState(cwd, refresh || !same);
 		} catch {
 			git = { kind: 'unavailable', reason: 'The working folder is unavailable.' };
 		}
-		const canIsolate = git.kind === 'repo' && !!vscode.workspace.workspaceFolders?.length
-			&& inSessionWorkspace(context, checkout?.project ?? cwd)
-			&& (!checkout || checkout.project === folder || (await gitState(checkout.project, refresh)).kind === 'repo');
-		const canInit = !checkout && git.kind === 'none' && await vscode.commands.getCommands(true).then(commands => commands.includes('git.init'), () => false);
+		const canInit = git.kind === 'none' && await vscode.commands.getCommands(true).then(commands => commands.includes('git.init'), () => false);
 		if (gitViews.get(webview) !== request || gitTarget(id) !== target || tabs.get(id)?.cwd !== cwd) { return; }
-		gitViews.set(webview, { id, cwd, git, canInit, canIsolate });
-		if (!same || previous.canInit !== canInit || previous.canIsolate !== canIsolate || JSON.stringify(previous.git) !== JSON.stringify(git)) {
-			void webview.postMessage({ type: 'gitState', tabId: id, cwd, git, canInit, canIsolate });
+		gitViews.set(webview, { id, cwd, git, canInit });
+		if (!same || previous.canInit !== canInit || JSON.stringify(previous.git) !== JSON.stringify(git)) {
+			void webview.postMessage({ type: 'gitState', tabId: id, cwd, git, canInit });
 		}
 	}
 	async function initializeGit(webview: vscode.Webview, id: string) {
 		const shown = gitViews.get(webview);
-		if (!shown?.canInit || records.get(id)?.worktree || shown.id !== id || !vscode.workspace.isTrusted || tabs.get(id)?.cwd !== shown.cwd) { return; }
+		if (!shown?.canInit || shown.id !== id || !vscode.workspace.isTrusted || tabs.get(id)?.cwd !== shown.cwd) { return; }
 		try {
 			if ((await gitState(shown.cwd, true)).kind === 'none' && gitTarget(id)?.webview === webview && tabs.get(id)?.cwd === shown.cwd) {
 				await vscode.commands.executeCommand('git.init');
@@ -383,7 +352,6 @@ export function activate(context: vscode.ExtensionContext) {
 		const visible = [...editors].filter(([, panel]) => panel.visible).map(([id]) => id);
 		if (view?.visible && active) { visible.push(active); }
 		for (const id of visible) { void refreshGit(id, true); }
-		void refreshSessionLocation();
 		if (visible.length) { gitPoll ??= setInterval(refreshGitViews, 10_000); }
 		else { clearInterval(gitPoll); gitPoll = undefined; }
 	}
@@ -410,7 +378,6 @@ export function activate(context: vscode.ExtensionContext) {
 	}
 	// Only send answer text to a view while its comparison is open.
 	const comparing = new WeakMap<vscode.Webview, string>();
-	const changes = new ComparisonChanges();
 	function comparisonPeers(group: string) {
 		return [...records.values()].filter(record => record.comparison === group && allowed(record.agent) && historyDirectory(record));
 	}
@@ -420,11 +387,7 @@ export function activate(context: vscode.ExtensionContext) {
 		if (view) { targets.push({ id: active, web: view.webview }); }
 		const visible = targets.filter(({ web, id }) => comparing.get(web) === id && records.get(id)?.comparison === group);
 		if (!visible.length) { return; }
-		const answers = comparisonPeers(group).map(record => {
-			const session = tabs.get(record.id);
-			const busy = !!(session?.busy || session?.activeChildren || session?.configuring || session?.awaitingInput);
-			return comparisonAnswer(record, session, changes.read(record, busy, () => publishComparison(group)));
-		});
+		const answers = comparisonPeers(group).map(record => comparisonAnswer(record, tabs.get(record.id)));
 		for (const { web, id } of visible) { void web.postMessage({ type: 'answers', tabId: id, answers }); }
 	}
 
@@ -437,10 +400,7 @@ export function activate(context: vscode.ExtensionContext) {
 				drafts.set(record.id, message.parts);
 			}
 			if (message.type === 'metadata' || message.type === 'state') { refreshUsage(); }
-			if (record.comparison && (message.type === 'transcript' || message.type === 'state')) {
-				if (controller.busy || controller.activeChildren) { changes.invalidate(record); }
-				publishComparison(record.comparison);
-			}
+			if (record.comparison && (message.type === 'transcript' || message.type === 'state')) { publishComparison(record.comparison); }
 			const panel = editors.get(record.id);
 			if (panel) { void panel.webview.postMessage(message); }
 			else if (active === record.id || message.type === 'restoreDraft') { void view?.webview.postMessage(message); }
@@ -452,8 +412,6 @@ export function activate(context: vscode.ExtensionContext) {
 			launcher: () => background.launcher(),
 			label: () => agents[record.agent].name + ' · ' + sessionName(record),
 			notify: (notice, detail) => notify(record, notice, detail),
-			unavailable: () => workspaces.unavailable(record),
-			validateFolder: () => workspaces.validate(record),
 		});
 		tabs.set(record.id, controller);
 		if (running) { controller.adopt(running.transport, running.state); }
@@ -475,10 +433,6 @@ export function activate(context: vscode.ExtensionContext) {
 			if (!running) { continue; }
 			if (tabs.has(key) || !isAgent(record.agent) || !allowed(record.agent) || !vscode.workspace.isTrusted) {
 				// Agents only run for sessions this window may use.
-				running.transport.kill();
-				continue;
-			}
-			if (record.worktree && (workspaces.unavailable(record) || !await workspaces.validate(record).then(() => true, () => false))) {
 				running.transport.kill();
 				continue;
 			}
@@ -515,7 +469,7 @@ export function activate(context: vscode.ExtensionContext) {
 			record.updatedAt = (sidebar.entries.get(key) ?? history.entries.get(key) ?? recent.entries.get(key))?.updatedAt;
 		}
 		recent.dispose();
-		if (active !== id && view) { comparing.delete(view.webview); newProject = undefined; }
+		if (active !== id && view) { comparing.delete(view.webview); }
 		active = id;
 		tabs.get(id)!.select();
 		refreshGitViews();
@@ -529,63 +483,40 @@ export function activate(context: vscode.ExtensionContext) {
 			mount(record);
 		}
 		record.updatedAt ??= info.updatedAt;
-		if (!record.worktree) {
-			record.pendingFirstPrompt = false;
-			record.cwd = info.cwd;
-		}
+		record.pendingFirstPrompt = false;
+		record.cwd = info.cwd;
 		record.title = info.title;
 		open(record.id);
 	}
 
-	function newChat(agent: AgentId, cwd?: string, worktree?: SessionRecord['worktree']): SessionRecord {
-		return { id: randomUUID(), agent, cwd, worktree, pendingFirstPrompt: true, messages: [] };
+	function newChat(agent: AgentId, cwd?: string): SessionRecord {
+		return { id: randomUUID(), agent, cwd, pendingFirstPrompt: true, messages: [] };
 	}
 
-	function add(agent: AgentId, cwd?: string) {
-		const record = newChat(agent, cwd);
-		mount(record);
-		open(record.id);
-	}
-
-	async function startIsolated(agent: AgentId, project: string, includeChanges: boolean) {
-		const prepared = await workspaces.prepare(project, { count: 1, includeChanges }, () => allowed(agent));
-		if (!prepared) { return; }
-		const [checkout] = prepared;
-		const record = newChat(agent, checkout.tree.cwd, checkout);
+	function add(agent: AgentId) {
+		const record = newChat(agent);
 		mount(record);
 		open(record.id);
 	}
 
 	const starting = new Set<string>();
-	/** Only an explicit handoff shares files. A comparison always starts fresh, even in an empty chat. */
+	/** Every chat works in the same folder. A comparison always starts fresh, even in an empty chat. */
 	async function startChats(source: SessionRecord, web: vscode.Webview, ids: unknown, action: unknown, input?: unknown[]) {
 		const session = tabs.get(source.id);
 		const cwd = session?.cwd;
-		const project = source.worktree?.project ?? cwd;
 		const current = () => !!session && tabs.get(source.id) === session && gitTarget(source.id)?.webview === web
 			&& !session.busy && !session.activeChildren && !session.awaitingInput && !session.configuring && session.cwd === cwd
-			&& vscode.workspace.isTrusted && allowed(source.agent) && !workspaces.unavailable(source);
-		if (!cwd || !project || !current()) { throw new Error(vscode.l10n.t('Wait for the current chat to finish.')); }
+			&& vscode.workspace.isTrusted && allowed(source.agent);
+		if (!cwd || !current()) { throw new Error(vscode.l10n.t('Wait for the current chat to finish.')); }
 		if (!historyDirectory(source)) { throw new Error(vscode.l10n.t('Open the original project to use this chat.')); }
 		const available = (await agentChoices()).available.map(agent => agent.id);
-		await workspaces.validate(source);
 		if (!current()) { return; }
 		const missing = vscode.l10n.t('Choose installed and enabled agents.');
-		const options = { includeChanges: true, parent: source.worktree?.tree };
 		if (action === 'review' || action === 'continue') {
 			if (!isAgent(ids) || ids === source.agent || !available.includes(ids)) { throw new Error(missing); }
-			const valid = () => current() && allowed(ids);
-			const checkout = action === 'review' ? (await workspaces.prepare(project, { ...options, count: 1 }, valid))?.[0] : source.worktree;
-			if (action === 'review' && !checkout) { return; }
-			let parts: Awaited<ReturnType<typeof transferDraft>> | undefined;
-			try {
-				const draft = await transferDraft(source, cwd, action, checkout?.tree);
-				if (!valid()) { return; }
-				parts = draft;
-			} finally {
-				if (!parts && action === 'review' && checkout) { await discardWorktree(checkout.tree); }
-			}
-			const target = newChat(ids, checkout?.tree.cwd ?? cwd, checkout);
+			const parts = await transferDraft(source, cwd, action);
+			if (!current() || !allowed(ids)) { return; }
+			const target = newChat(ids, cwd);
 			const topic = source.localTitle || source.title || firstPrompt(source.messages) || agents[source.agent].name;
 			target.title = action === 'review' ? vscode.l10n.t('Review · {0}', topic) : vscode.l10n.t('Continue · {0}', topic);
 			drafts.set(target.id, [...parts]);
@@ -600,12 +531,9 @@ export function activate(context: vscode.ExtensionContext) {
 		if (action !== 'compare' || !Array.isArray(input) || !input.length) { return; }
 		const targets = comparisonTargets(ids, available);
 		if (targets.length < 2 || !targets.every(allowed)) { throw new Error(missing); }
-		const prepared = await workspaces.prepare(project, { ...options, count: targets.length }, () => current() && targets.every(allowed));
-		if (!prepared) { return; }
 		const comparison = randomUUID();
-		const chats = targets.map((agent, index) => {
-			const checkout = prepared[index];
-			const record = newChat(agent, checkout.tree.cwd, checkout);
+		const chats = targets.map(agent => {
+			const record = newChat(agent, cwd);
 			record.comparison = comparison;
 			mount(record);
 			return record;
@@ -613,11 +541,12 @@ export function activate(context: vscode.ExtensionContext) {
 		drafts.delete(source.id);
 		void web.postMessage({ type: 'comparisonSent', tabId: source.id });
 		const editor = editors.has(source.id);
-		// Replace an unused starter tab without ever reusing its connection to the original folder.
-		if (!editor && source.pendingFirstPrompt && !source.worktree && !source.messages.length && !source.resources && !source.comparison) {
+		// Replace an unused starter tab.
+		if (!editor && source.pendingFirstPrompt && !source.messages.length && !source.resources && !source.comparison) {
 			disposeSession(source.id);
 		}
-		for (const chat of chats) { void tabs.get(chat.id)!.send(input); }
+		const prompt = comparisonPrompt(input);
+		for (const chat of chats) { void tabs.get(chat.id)!.send(prompt); }
 		const first = chats[0];
 		open(first.id);
 		if (editor) { await vscode.commands.executeCommand('otrion.chat.focus'); }
@@ -640,7 +569,7 @@ export function activate(context: vscode.ExtensionContext) {
 		drafts.delete(id);
 		const record = records.get(id);
 		if (!record) { return; }
-		if (!keepRecord && !record.worktree && !record.messages.length) {
+		if (!keepRecord && !record.messages.length) {
 			records.delete(id);
 			transcripts.update(id, []);
 		} else {
@@ -719,16 +648,9 @@ export function activate(context: vscode.ExtensionContext) {
 				return;
 			}
 			if (message?.tabId !== current && !(message?.type === 'listHistory' && message.sidebar && !editorId)) { return; }
-			if (!editorId && message.type === 'endNewSession') { newProject = undefined; return; }
 			if (!editorId && message.type === 'newSession') {
 				if (!isAgent(message.id) || !allowed(message.id)) { return; }
-				const project = newProject?.tabId === current && inSessionWorkspace(context, newProject.path) ? newProject : undefined;
-				newProject = undefined;
-				if (message.isolation === 'head' || message.isolation === 'changes') {
-					if (project?.kind === 'repo') {
-						void startIsolated(message.id, project.path, message.isolation === 'changes').catch(error => vscode.window.showErrorMessage(error.message));
-					}
-				} else { add(message.id, project?.path); }
+				add(message.id);
 				return;
 			}
 			if (!editorId && message.type === 'chooseAgent') { void requestMenu('new', !active); return; }
@@ -784,7 +706,6 @@ export function activate(context: vscode.ExtensionContext) {
 					if (!message.open || !group || !vscode.workspace.isTrusted) { comparing.delete(webview); break; }
 					comparing.set(webview, current);
 					const peers = comparisonPeers(group);
-					for (const peer of peers) { changes.invalidate(peer); }
 					void Promise.all(peers.map(load)).then(() => publishComparison(group));
 					break;
 				}
@@ -794,22 +715,6 @@ export function activate(context: vscode.ExtensionContext) {
 						open(peer.id);
 						if (editorId && !editors.has(peer.id)) { void vscode.commands.executeCommand('otrion.chat.focus'); }
 					}
-					break;
-				}
-				case 'worktree': {
-					const source = records.get(current)!;
-					const target = message.id ? records.get(message.id) : source;
-					if (!target) { break; }
-					const visible = () => gitTarget(current)?.webview === webview && allowed(target.agent)
-						&& (target === source || (!!source.comparison && target.comparison === source.comparison && comparing.get(webview) === current));
-					if (!visible()) { break; }
-					void workspaces.action(target, message.action, visible)
-						.catch(error => vscode.window.showErrorMessage(error.message)).finally(() => {
-							save();
-							refreshGitViews();
-							changes.invalidate(target);
-							if (target.comparison) { publishComparison(target.comparison); }
-						});
 					break;
 				}
 				case 'refreshGit': void refreshGit(current, true); break;
@@ -828,11 +733,6 @@ export function activate(context: vscode.ExtensionContext) {
 					break;
 				case 'sessionActions': {
 					const record = records.get(current)!;
-					if (message.item?.action === 'delete' && record.worktree && record.worktree.state !== 'discarded') {
-						void webview.postMessage({ type: 'sessionActionResult', tabId: current, request: message.request,
-							error: vscode.l10n.t('Discard the worktree from the Git menu before deleting this chat.') });
-						break;
-					}
 					void tab.manage(message.request, message.item, () => isSaved(current), change => {
 						if (tabs.get(current) !== tab) { return; }
 						const key = record.agent + '/' + record.remoteId;
@@ -844,7 +744,7 @@ export function activate(context: vscode.ExtensionContext) {
 						}
 						if (change.action === 'fork') {
 							const fork: SessionRecord = { id: randomUUID(), agent: record.agent, remoteId: change.id, cwd: record.cwd,
-								updatedAt: new Date().toISOString(), messages: [], resources: record.resources, worktree: record.worktree };
+								updatedAt: new Date().toISOString(), messages: [], resources: record.resources };
 							mount(fork);
 							open(fork.id);
 							if (editorId) { void vscode.commands.executeCommand('otrion.chat.focus'); }
@@ -930,14 +830,7 @@ export function activate(context: vscode.ExtensionContext) {
 					break;
 				case 'sendQueued': void tab.sendQueued(message.id); break;
 				case 'discardQueued': tab.discardQueued(message.id); break;
-				case 'send': {
-					const reason = workspaces.unavailable(records.get(current)!);
-					if (reason) {
-						void webview.postMessage({ type: 'restoreDraft', tabId: current, parts: message.parts });
-						void vscode.window.showWarningMessage(reason);
-					} else { void tab.send(message.parts); }
-					break;
-				}
+				case 'send': void tab.send(message.parts); break;
 				case 'stop': tab.stop(); break;
 			}
 		});
