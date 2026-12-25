@@ -45,6 +45,7 @@ export type FromWebviewMessage = {
 	'did-context-menu': { clientX: number; clientY: number; context: { [key: string]: unknown } };
 	'drag-start': void;
 	'drag': WebViewDragEvent;
+	'did-drop-files': { readonly files: readonly File[] };
 	'updated-intrinsic-content-size': { width: number; height: number };
 };
 

@@ -13,12 +13,15 @@ import * as nls from '../../../../nls.js';
 import { IContextKeyService, IScopedContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
+import { LocalSelectionTransfer } from '../../../../platform/dnd/browser/dnd.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { DraggedEditorGroupIdentifier, DraggedEditorIdentifier, registerContentDropTarget } from '../../../browser/dnd.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorOpenContext, IEditorPaneSelection } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IOverlayWebview } from '../../webview/browser/webview.js';
+import { isOtrionChatWebview, registerWebviewResourceDrop } from '../../webview/browser/webviewResourceDrop.js';
 import { WebviewWindowDragMonitor } from '../../webview/browser/webviewWindowDragMonitor.js';
 import { WebviewInput } from './webviewEditorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
@@ -47,6 +50,9 @@ export class WebviewEditor extends EditorPane {
 
 	private readonly _webviewVisibleDisposables = this._register(new DisposableStore());
 	private readonly _onFocusWindowHandler = this._register(new MutableDisposable());
+
+	private readonly _editorTransfer = LocalSelectionTransfer.getInstance<DraggedEditorIdentifier>();
+	private readonly _groupTransfer = LocalSelectionTransfer.getInstance<DraggedEditorGroupIdentifier>();
 
 	private readonly _onDidFocusWebview = this._register(new Emitter<void>());
 	public override get onDidFocus(): Event<any> { return this._onDidFocusWebview.event; }
@@ -203,6 +209,17 @@ export class WebviewEditor extends EditorPane {
 		this._webviewVisibleDisposables.add(this._editorGroupsService.createEditorDropTarget(input.webview.container, {
 			containsGroup: (group) => this.group.id === group.id
 		}));
+
+		if (isOtrionChatWebview(input.viewType, input.webview.extension?.id?.value)) {
+			this._webviewVisibleDisposables.add(registerContentDropTarget(input.webview.container));
+			if (this._element?.parentElement) {
+				// The webview is outside the group's element: its anchor there ends an overlay that the drag got over the tabs
+				this._webviewVisibleDisposables.add(registerContentDropTarget(this._element.parentElement));
+			}
+			this._webviewVisibleDisposables.add(registerWebviewResourceDrop(input.webview, this.window, {
+				ignoreDrag: () => this._editorTransfer.hasData(DraggedEditorIdentifier.prototype) || this._groupTransfer.hasData(DraggedEditorGroupIdentifier.prototype)
+			}));
+		}
 
 		this._webviewVisibleDisposables.add(new WebviewWindowDragMonitor(this.window, () => this.webview));
 

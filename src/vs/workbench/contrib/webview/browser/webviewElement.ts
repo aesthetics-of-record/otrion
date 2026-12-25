@@ -344,6 +344,10 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 			this.handleDragEvent('drag', event);
 		}));
 
+		this._register(this.on('did-drop-files', ({ files }) => {
+			this._onDidDropFiles.fire(files);
+		}));
+
 		this._register(this.on('updated-intrinsic-content-size', (event) => {
 			this.intrinsicContentSize.set({ width: event.width, height: event.height }, undefined, undefined);
 		}));
@@ -396,6 +400,9 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 
 	private readonly _onDidWheel = this._register(new Emitter<IMouseWheelEvent>());
 	public readonly onDidWheel = this._onDidWheel.event;
+
+	private readonly _onDidDropFiles = this._register(new Emitter<readonly File[]>());
+	public readonly onDidDropFiles = this._onDidDropFiles.event;
 
 	private readonly _onDidUpdateState = this._register(new Emitter<string | undefined>());
 	public readonly onDidUpdateState = this._onDidUpdateState.event;
