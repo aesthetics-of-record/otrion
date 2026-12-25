@@ -5,7 +5,7 @@
 	<meta charset="UTF-8">
 
 	<meta http-equiv="Content-Security-Policy"
-		content="default-src 'none'; script-src 'sha256-97WXP4i2DCe9NvOvmdswZ6mW9H6FFmvxaldj0ljQcrs=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
+		content="default-src 'none'; script-src 'sha256-PAltFkfF48ifmBC7MVB3pSCp3Cws7038TorqTeNjtUk=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
 
 	<!-- Disable pinch zooming -->
 	<meta name="viewport"
@@ -841,6 +841,8 @@
 
 			// Only handle drags from outside editor for now
 			if (e.dataTransfer.items.length && Array.prototype.every.call(e.dataTransfer.items, item => item.kind === 'file')) {
+				// Accept the files already, as a quick drop can come without a dragover
+				e.preventDefault();
 				hostMessaging.postMessage('drag-start', undefined);
 			}
 		}
@@ -868,7 +870,18 @@
 		}
 
 		function handleInnerDropEvent(/**@type {DragEvent} */e) {
+			if (e.defaultPrevented) {
+				// Extension code has already handled this event
+				return;
+			}
+
 			e.preventDefault();
+
+			// The workbench can read the paths of the files, which are not available here
+			const files = Array.from(e.dataTransfer?.files ?? []);
+			if (files.length) {
+				hostMessaging.postMessage('did-drop-files', { files });
+			}
 		}
 
 		/**

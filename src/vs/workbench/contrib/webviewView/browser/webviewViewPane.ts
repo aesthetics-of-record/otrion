@@ -4,12 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { addDisposableListener, EventType, findParentWithClass, getWindow } from '../../../../base/browser/dom.js';
-import { DataTransfers } from '../../../../base/browser/dnd.js';
-import { CodeDataTransfers, containsDragType, extractEditorsDropData } from '../../../../platform/dnd/browser/dnd.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
-import { Schemas } from '../../../../base/common/network.js';
 import { MenuId } from '../../../../platform/actions/common/actions.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
@@ -27,6 +24,7 @@ import { Memento } from '../../../common/memento.js';
 import { IViewBadge, IViewDescriptorService } from '../../../common/views.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { ExtensionKeyedWebviewOriginStore, IOverlayWebview, IWebviewService, WebviewContentPurpose } from '../../webview/browser/webview.js';
+import { isOtrionChatWebview, registerWebviewResourceDrop } from '../../webview/browser/webviewResourceDrop.js';
 import { WebviewWindowDragMonitor } from '../../webview/browser/webviewWindowDragMonitor.js';
 import { IWebviewViewService, WebviewView } from './webviewViewService.js';
 import { IActivityService, NumberBadge } from '../../../services/activity/common/activity.js';
@@ -195,39 +193,8 @@ export class WebviewViewPane extends ViewPane {
 			this.viewState[storageKeys.webviewState] = webview.state;
 		}));
 
-		// Desktop file paths are available in the workbench, outside the sandboxed chat iframe.
-		if (this.id === 'otrion.chat' && this.extensionId?.value === 'otrion.otrion-chat') {
-			const target = getWindow(this.element);
-			const accepts = (e: DragEvent) => e.composedPath().includes(webview.container) && containsDragType(e, DataTransfers.FILES, CodeDataTransfers.FILES, CodeDataTransfers.EDITORS, DataTransfers.RESOURCES);
-			let over = false;
-			const setOver = (value: boolean) => {
-				if (over !== value) {
-					over = value;
-					void webview.postMessage({ type: 'resourceDrag', over });
-				}
-			};
-			this._webviewDisposables.add(addDisposableListener(target, EventType.DRAG_LEAVE, e => {
-				if (over && !(e.relatedTarget instanceof target.Node && webview.container.contains(e.relatedTarget))) { setOver(false); }
-			}, true));
-			this._webviewDisposables.add(addDisposableListener(target, EventType.DRAG_END, () => setOver(false), true));
-			this._webviewDisposables.add(addDisposableListener(target, EventType.BLUR, () => setOver(false)));
-			this._webviewDisposables.add(addDisposableListener(target, EventType.DRAG_OVER, e => {
-				setOver(accepts(e));
-				if (over && e.dataTransfer) {
-					e.preventDefault();
-					e.dataTransfer.dropEffect = 'copy';
-				}
-			}, true));
-			this._webviewDisposables.add(addDisposableListener(target, EventType.DROP, e => {
-				setOver(false);
-				if (!accepts(e)) { return; }
-				const uris = extractEditorsDropData(e).flatMap(({ resource }) =>
-					resource && (resource.scheme === Schemas.file || resource.scheme === Schemas.vscodeRemote) ? [resource.toString()] : []);
-				e.preventDefault();
-				e.stopPropagation();
-				webview.windowDidDragEnd();
-				if (uris.length) { void webview.postMessage({ type: 'droppedResources', uris }); }
-			}, true));
+		if (isOtrionChatWebview(this.id, this.extensionId?.value)) {
+			this._webviewDisposables.add(registerWebviewResourceDrop(webview, getWindow(this.element)));
 		}
 
 		// Re-dispatch all drag events back to the drop target to support view drag drop

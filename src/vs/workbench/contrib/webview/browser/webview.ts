@@ -255,6 +255,11 @@ export interface IWebview extends IDisposable {
 	readonly onDidScroll: Event<{ readonly scrollYPercentage: number }>;
 	readonly onDidWheel: Event<IMouseWheelEvent>;
 
+	/**
+	 * Fired when desktop files or folders are dropped on the content of the webview and the content did not handle it.
+	 */
+	readonly onDidDropFiles: Event<readonly File[]>;
+
 	readonly onDidUpdateState: Event<string | undefined>;
 
 	/**
